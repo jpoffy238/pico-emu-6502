@@ -14,12 +14,45 @@
  * run, from the row's own operand_bytes count. */
 typedef uint16_t (*AddrResolver)(Cpu6502 *cpu);
 
+/* READ: resolve an address, read the byte there, hand it to `apply` (a
+ * register gets set from memory - LDA/LDX/LDY). STORE: resolve an address,
+ * ask `store_value` for a byte (a register's own current value), write it
+ * there (STA/STX/STY) - the opposite direction, no read at all. MODIFY:
+ * resolve an address, read-modify-write it via `modify` (INC/DEC memory) -
+ * `modify` computes the new byte and updates flags itself, same as `apply`
+ * does for READ. IMPLIED: no address at all - `apply_implied` just acts
+ * directly on registers (the T** transfers, INX/DEX/INY/DEY); `resolve` is
+ * NULL on every IMPLIED row and cpu6502_step() never calls it. Real 6502
+ * STORE/MODIFY opcodes also never carry a page-cross cycle penalty (they
+ * always take the fixed worst-case cycle count) - `page_cross_penalty` is
+ * false on every such row for that reason, though nothing consumes it yet
+ * either way. Mirrors the Java project's own Operation.Kind switch in
+ * TableInstruction.exeute() - all four kinds it uses, now that IMPLIED and
+ * MODIFY are both needed too. BRANCH is its own fifth shape, deliberately
+ * NOT forced into the others: the Java project hand-wrote branches
+ * separately from its own TableInstruction for the same reason (see
+ * cpu6502_step()'s own comment on it) - a relative branch's one operand
+ * byte is a signed displacement applied to PC itself, not an address to
+ * read/write/modify through. */
+typedef enum {
+	OPKIND_READ,
+	OPKIND_STORE,
+	OPKIND_MODIFY,
+	OPKIND_IMPLIED,
+	OPKIND_BRANCH,
+} OpcodeKind;
+
 typedef struct {
 	uint8_t opcode;
-	AddrResolver resolve;
+	AddrResolver resolve; /* NULL for OPKIND_IMPLIED/OPKIND_BRANCH */
 	uint8_t operand_bytes;
 	bool page_cross_penalty; /* tracked, not consumed yet - no cycle timing goal here */
-	void (*apply)(Cpu6502 *cpu, uint8_t value);
+	OpcodeKind kind;
+	void (*apply)(Cpu6502 *cpu, uint8_t value); /* OPKIND_READ only */
+	uint8_t (*store_value)(Cpu6502 *cpu); /* OPKIND_STORE only */
+	uint8_t (*modify)(Cpu6502 *cpu, uint8_t value); /* OPKIND_MODIFY only */
+	void (*apply_implied)(Cpu6502 *cpu); /* OPKIND_IMPLIED only */
+	bool (*condition)(Cpu6502 *cpu); /* OPKIND_BRANCH only - true means take the branch */
 } OpcodeRow;
 
 static uint16_t read16_abs(Cpu6502 *cpu, uint16_t at) {
@@ -51,6 +84,11 @@ static uint16_t resolve_zero_page_x(Cpu6502 *cpu) {
 	return (uint8_t) (zp + cpu->x);
 }
 
+static uint16_t resolve_zero_page_y(Cpu6502 *cpu) {
+	uint8_t zp = bus_read8(cpu->bus, cpu->pc);
+	return (uint8_t) (zp + cpu->y);
+}
+
 static uint16_t resolve_absolute(Cpu6502 *cpu) {
 	return read16_abs(cpu, cpu->pc);
 }
@@ -80,15 +118,384 @@ static void apply_lda(Cpu6502 *cpu, uint8_t value) {
 	cpu6502_update_nz(cpu, value);
 }
 
+static void apply_ldx(Cpu6502 *cpu, uint8_t value) {
+	cpu->x = value;
+	cpu6502_update_nz(cpu, value);
+}
+
+static void apply_ldy(Cpu6502 *cpu, uint8_t value) {
+	cpu->y = value;
+	cpu6502_update_nz(cpu, value);
+}
+
+static uint8_t store_a(Cpu6502 *cpu) {
+	return cpu->a;
+}
+
+static uint8_t store_x(Cpu6502 *cpu) {
+	return cpu->x;
+}
+
+static uint8_t store_y(Cpu6502 *cpu) {
+	return cpu->y;
+}
+
+static void transfer_ax(Cpu6502 *cpu) { /* TAX */
+	cpu->x = cpu->a;
+	cpu6502_update_nz(cpu, cpu->x);
+}
+
+static void transfer_xa(Cpu6502 *cpu) { /* TXA */
+	cpu->a = cpu->x;
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+static void transfer_ay(Cpu6502 *cpu) { /* TAY */
+	cpu->y = cpu->a;
+	cpu6502_update_nz(cpu, cpu->y);
+}
+
+static void transfer_ya(Cpu6502 *cpu) { /* TYA */
+	cpu->a = cpu->y;
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+static void transfer_sx(Cpu6502 *cpu) { /* TSX */
+	cpu->x = cpu->sp;
+	cpu6502_update_nz(cpu, cpu->x);
+}
+
+static void transfer_xs(Cpu6502 *cpu) { /* TXS - the one transfer that touches no flags at all */
+	cpu->sp = cpu->x;
+}
+
+static void increment_x(Cpu6502 *cpu) { /* INX */
+	cpu->x = (uint8_t) (cpu->x + 1);
+	cpu6502_update_nz(cpu, cpu->x);
+}
+
+static void decrement_x(Cpu6502 *cpu) { /* DEX */
+	cpu->x = (uint8_t) (cpu->x - 1);
+	cpu6502_update_nz(cpu, cpu->x);
+}
+
+static void increment_y(Cpu6502 *cpu) { /* INY */
+	cpu->y = (uint8_t) (cpu->y + 1);
+	cpu6502_update_nz(cpu, cpu->y);
+}
+
+static void decrement_y(Cpu6502 *cpu) { /* DEY */
+	cpu->y = (uint8_t) (cpu->y - 1);
+	cpu6502_update_nz(cpu, cpu->y);
+}
+
+static uint8_t modify_inc(Cpu6502 *cpu, uint8_t value) {
+	uint8_t result = (uint8_t) (value + 1);
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+static uint8_t modify_dec(Cpu6502 *cpu, uint8_t value) {
+	uint8_t result = (uint8_t) (value - 1);
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+/* Flag instructions touch exactly the one named bit and nothing else -
+ * never N/Z, unlike nearly everything above. There is deliberately no SEV:
+ * real 6502 can only clear V directly (CLV); it's otherwise only ever set
+ * as an ALU side effect. */
+static void clear_carry(Cpu6502 *cpu) { /* CLC */
+	cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+}
+
+static void set_carry(Cpu6502 *cpu) { /* SEC */
+	cpu->p |= CPU6502_FLAG_C;
+}
+
+static void clear_interrupt_disable(Cpu6502 *cpu) { /* CLI */
+	cpu->p &= (uint8_t) ~CPU6502_FLAG_I;
+}
+
+static void set_interrupt_disable(Cpu6502 *cpu) { /* SEI */
+	cpu->p |= CPU6502_FLAG_I;
+}
+
+static void clear_decimal(Cpu6502 *cpu) { /* CLD */
+	cpu->p &= (uint8_t) ~CPU6502_FLAG_D;
+}
+
+static void set_decimal(Cpu6502 *cpu) { /* SED */
+	cpu->p |= CPU6502_FLAG_D;
+}
+
+static void clear_overflow(Cpu6502 *cpu) { /* CLV */
+	cpu->p &= (uint8_t) ~CPU6502_FLAG_V;
+}
+
+/* Shared ADC/SBC core. Real 6502 hardware computes SBC as an ADC against
+ * the ONE'S-COMPLEMENT of the operand through the exact same adder/carry
+ * logic - apply_sbc below just calls this with `~value`, rather than
+ * duplicating the carry/overflow math with subtraction instead of
+ * addition. The well-known overflow formula, `~(a^m) & (a^result) & 0x80`:
+ * overflow only when A and the (possibly-inverted) operand share a sign
+ * and the result's sign differs from both.
+ * NOTE: binary mode only - decimal mode (BCD, when the D flag is set) is
+ * NOT implemented yet. D can be set/cleared (CLD/SED) but ADC/SBC always
+ * do plain binary math regardless of D's state - a known, explicitly
+ * deferred gap, not a silent bug. */
+static void add_with_carry(Cpu6502 *cpu, uint8_t value) {
+	uint8_t carry_in = (cpu->p & CPU6502_FLAG_C) ? 1 : 0;
+	uint16_t sum = (uint16_t) (cpu->a + value + carry_in);
+	uint8_t result = (uint8_t) sum;
+	bool overflow = ((uint8_t) (~(cpu->a ^ value) & (cpu->a ^ result)) & 0x80) != 0;
+
+	if (sum > 0xFF) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	if (overflow) {
+		cpu->p |= CPU6502_FLAG_V;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_V;
+	}
+	cpu->a = result;
+	cpu6502_update_nz(cpu, result);
+}
+
+static void apply_adc(Cpu6502 *cpu, uint8_t value) {
+	add_with_carry(cpu, value);
+}
+
+static void apply_sbc(Cpu6502 *cpu, uint8_t value) {
+	add_with_carry(cpu, (uint8_t) ~value);
+}
+
+static void apply_and(Cpu6502 *cpu, uint8_t value) {
+	cpu->a = (uint8_t) (cpu->a & value);
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+static void apply_ora(Cpu6502 *cpu, uint8_t value) {
+	cpu->a = (uint8_t) (cpu->a | value);
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+static void apply_eor(Cpu6502 *cpu, uint8_t value) {
+	cpu->a = (uint8_t) (cpu->a ^ value);
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+/* Shared CMP/CPX/CPY core: an unsigned compare that sets C/Z/N exactly as
+ * if `reg - value` had been computed, but never writes the result back
+ * and never touches V (unlike ADC/SBC - CMP-family instructions affect no
+ * other flag). */
+static void compare(Cpu6502 *cpu, uint8_t reg, uint8_t value) {
+	uint8_t result = (uint8_t) (reg - value);
+	if (reg >= value) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	cpu6502_update_nz(cpu, result);
+}
+
+static void apply_cmp(Cpu6502 *cpu, uint8_t value) {
+	compare(cpu, cpu->a, value);
+}
+
+static void apply_cpx(Cpu6502 *cpu, uint8_t value) {
+	compare(cpu, cpu->x, value);
+}
+
+static void apply_cpy(Cpu6502 *cpu, uint8_t value) {
+	compare(cpu, cpu->y, value);
+}
+
+/* BIT is a real, easy-to-get-backward quirk: N and V come directly from
+ * bits 7 and 6 of the MEMORY operand itself, not from the A&value result -
+ * only Z is computed from the AND. A is never modified. */
+static void apply_bit(Cpu6502 *cpu, uint8_t value) {
+	uint8_t masked = (uint8_t) (cpu->a & value);
+	if (masked == 0) {
+		cpu->p |= CPU6502_FLAG_Z;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_Z;
+	}
+	if (value & 0x80) {
+		cpu->p |= CPU6502_FLAG_N;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_N;
+	}
+	if (value & 0x40) {
+		cpu->p |= CPU6502_FLAG_V;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_V;
+	}
+}
+
+/* Branch conditions - each pair tests the opposite sense of the same bit. */
+static bool cond_pl(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_N) == 0; } /* BPL */
+static bool cond_mi(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_N) != 0; } /* BMI */
+static bool cond_vc(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_V) == 0; } /* BVC */
+static bool cond_vs(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_V) != 0; } /* BVS */
+static bool cond_cc(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_C) == 0; } /* BCC */
+static bool cond_cs(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_C) != 0; } /* BCS */
+static bool cond_ne(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_Z) == 0; } /* BNE */
+static bool cond_eq(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_Z) != 0; } /* BEQ */
+
 static const OpcodeRow OPCODE_TABLE[] = {
-    {0xA9, resolve_immediate, 1, false, apply_lda},
-    {0xA5, resolve_zero_page, 1, false, apply_lda},
-    {0xB5, resolve_zero_page_x, 1, false, apply_lda},
-    {0xAD, resolve_absolute, 2, false, apply_lda},
-    {0xBD, resolve_absolute_x, 2, true, apply_lda},
-    {0xB9, resolve_absolute_y, 2, true, apply_lda},
-    {0xA1, resolve_indexed_indirect, 1, false, apply_lda},
-    {0xB1, resolve_indirect_indexed, 1, true, apply_lda},
+    {0xA9, resolve_immediate, 1, false, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xA5, resolve_zero_page, 1, false, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xB5, resolve_zero_page_x, 1, false, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xAD, resolve_absolute, 2, false, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xBD, resolve_absolute_x, 2, true, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xB9, resolve_absolute_y, 2, true, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xA1, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    {0xB1, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_lda, NULL, NULL, NULL, NULL},
+    /* LDX has no Zero Page,X (X can't index itself) and none of LDA's
+     * (Indirect,X)/(Indirect,Y) forms - those two are accumulator-only
+     * addressing modes. Zero Page,Y and Absolute,Y use Y instead, for the
+     * same reason. */
+    {0xA2, resolve_immediate, 1, false, OPKIND_READ, apply_ldx, NULL, NULL, NULL, NULL},
+    {0xA6, resolve_zero_page, 1, false, OPKIND_READ, apply_ldx, NULL, NULL, NULL, NULL},
+    {0xB6, resolve_zero_page_y, 1, false, OPKIND_READ, apply_ldx, NULL, NULL, NULL, NULL},
+    {0xAE, resolve_absolute, 2, false, OPKIND_READ, apply_ldx, NULL, NULL, NULL, NULL},
+    {0xBE, resolve_absolute_y, 2, true, OPKIND_READ, apply_ldx, NULL, NULL, NULL, NULL},
+    /* LDY mirrors LDX with X/Y swapped: no Zero Page,Y/Absolute,Y (Y can't
+     * index itself) and no indirect forms - uses the same Zero Page,X and
+     * Absolute,X resolvers LDA already needed, no new resolver required. */
+    {0xA0, resolve_immediate, 1, false, OPKIND_READ, apply_ldy, NULL, NULL, NULL, NULL},
+    {0xA4, resolve_zero_page, 1, false, OPKIND_READ, apply_ldy, NULL, NULL, NULL, NULL},
+    {0xB4, resolve_zero_page_x, 1, false, OPKIND_READ, apply_ldy, NULL, NULL, NULL, NULL},
+    {0xAC, resolve_absolute, 2, false, OPKIND_READ, apply_ldy, NULL, NULL, NULL, NULL},
+    {0xBC, resolve_absolute_x, 2, true, OPKIND_READ, apply_ldy, NULL, NULL, NULL, NULL},
+    /* STA: every LDA addressing mode except Immediate (storing "to an
+     * immediate operand" is meaningless) - real 6502 STORE opcodes never
+     * carry a page-cross penalty, unlike their READ counterparts. */
+    {0x85, resolve_zero_page, 1, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x95, resolve_zero_page_x, 1, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x8D, resolve_absolute, 2, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x9D, resolve_absolute_x, 2, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x99, resolve_absolute_y, 2, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x81, resolve_indexed_indirect, 1, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    {0x91, resolve_indirect_indexed, 1, false, OPKIND_STORE, NULL, store_a, NULL, NULL, NULL},
+    /* STX: real 6502 has only Zero Page/Zero Page,Y/Absolute - no indexed
+     * Absolute form at all, store or otherwise. */
+    {0x86, resolve_zero_page, 1, false, OPKIND_STORE, NULL, store_x, NULL, NULL, NULL},
+    {0x96, resolve_zero_page_y, 1, false, OPKIND_STORE, NULL, store_x, NULL, NULL, NULL},
+    {0x8E, resolve_absolute, 2, false, OPKIND_STORE, NULL, store_x, NULL, NULL, NULL},
+    /* STY: mirrors STX with X/Y swapped - Zero Page/Zero Page,X/Absolute. */
+    {0x84, resolve_zero_page, 1, false, OPKIND_STORE, NULL, store_y, NULL, NULL, NULL},
+    {0x94, resolve_zero_page_x, 1, false, OPKIND_STORE, NULL, store_y, NULL, NULL, NULL},
+    {0x8C, resolve_absolute, 2, false, OPKIND_STORE, NULL, store_y, NULL, NULL, NULL},
+    /* Register transfers - all IMPLIED, no resolver/operand bytes at all.
+     * TXS is the one real-hardware exception that touches no flags. */
+    {0xAA, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_ax, NULL}, /* TAX */
+    {0x8A, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_xa, NULL}, /* TXA */
+    {0xA8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_ay, NULL}, /* TAY */
+    {0x98, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_ya, NULL}, /* TYA */
+    {0xBA, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_sx, NULL}, /* TSX */
+    {0x9A, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, transfer_xs, NULL}, /* TXS */
+    /* X/Y increment/decrement - also IMPLIED, register-only. */
+    {0xE8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, increment_x, NULL}, /* INX */
+    {0xCA, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, decrement_x, NULL}, /* DEX */
+    {0xC8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, increment_y, NULL}, /* INY */
+    {0x88, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, decrement_y, NULL}, /* DEY */
+    /* Memory INC/DEC - MODIFY, real 6502 has no accumulator form (that's a
+     * 65C02 addition) so only the four memory addressing modes exist. */
+    {0xE6, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_inc, NULL, NULL},
+    {0xF6, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_inc, NULL, NULL},
+    {0xEE, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_inc, NULL, NULL},
+    {0xFE, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_inc, NULL, NULL},
+    {0xC6, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_dec, NULL, NULL},
+    {0xD6, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_dec, NULL, NULL},
+    {0xCE, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_dec, NULL, NULL},
+    {0xDE, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_dec, NULL, NULL},
+    /* Flag instructions - IMPLIED, touch only their one named bit. No SEV
+     * (see clear_overflow's own comment). */
+    {0x18, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, clear_carry, NULL}, /* CLC */
+    {0x38, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, set_carry, NULL}, /* SEC */
+    {0x58, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, clear_interrupt_disable, NULL}, /* CLI */
+    {0x78, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, set_interrupt_disable, NULL}, /* SEI */
+    {0xD8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, clear_decimal, NULL}, /* CLD */
+    {0xF8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, set_decimal, NULL}, /* SED */
+    {0xB8, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, clear_overflow, NULL}, /* CLV */
+    /* Relative branches - one signed displacement byte, see cpu6502_step()
+     * for how it's applied. */
+    {0x10, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_pl}, /* BPL */
+    {0x30, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_mi}, /* BMI */
+    {0x50, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_vc}, /* BVC */
+    {0x70, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_vs}, /* BVS */
+    {0x90, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_cc}, /* BCC */
+    {0xB0, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_cs}, /* BCS */
+    {0xD0, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_ne}, /* BNE */
+    {0xF0, NULL, 1, false, OPKIND_BRANCH, NULL, NULL, NULL, NULL, cond_eq}, /* BEQ */
+    /* ALU family - ADC/SBC/AND/ORA/EOR/CMP all share LDA's own full
+     * 8-mode set. Decimal mode is NOT implemented for ADC/SBC yet - see
+     * add_with_carry's own comment. */
+    {0x69, resolve_immediate, 1, false, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x65, resolve_zero_page, 1, false, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x75, resolve_zero_page_x, 1, false, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x6D, resolve_absolute, 2, false, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x7D, resolve_absolute_x, 2, true, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x79, resolve_absolute_y, 2, true, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x61, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0x71, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_adc, NULL, NULL, NULL, NULL},
+    {0xE9, resolve_immediate, 1, false, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xE5, resolve_zero_page, 1, false, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xF5, resolve_zero_page_x, 1, false, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xED, resolve_absolute, 2, false, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xFD, resolve_absolute_x, 2, true, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xF9, resolve_absolute_y, 2, true, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xE1, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0xF1, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_sbc, NULL, NULL, NULL, NULL},
+    {0x29, resolve_immediate, 1, false, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x25, resolve_zero_page, 1, false, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x35, resolve_zero_page_x, 1, false, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x2D, resolve_absolute, 2, false, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x3D, resolve_absolute_x, 2, true, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x39, resolve_absolute_y, 2, true, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x21, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x31, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_and, NULL, NULL, NULL, NULL},
+    {0x09, resolve_immediate, 1, false, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x05, resolve_zero_page, 1, false, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x15, resolve_zero_page_x, 1, false, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x0D, resolve_absolute, 2, false, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x1D, resolve_absolute_x, 2, true, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x19, resolve_absolute_y, 2, true, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x01, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x11, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_ora, NULL, NULL, NULL, NULL},
+    {0x49, resolve_immediate, 1, false, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x45, resolve_zero_page, 1, false, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x55, resolve_zero_page_x, 1, false, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x4D, resolve_absolute, 2, false, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x5D, resolve_absolute_x, 2, true, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x59, resolve_absolute_y, 2, true, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x41, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0x51, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_eor, NULL, NULL, NULL, NULL},
+    {0xC9, resolve_immediate, 1, false, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xC5, resolve_zero_page, 1, false, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xD5, resolve_zero_page_x, 1, false, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xCD, resolve_absolute, 2, false, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xDD, resolve_absolute_x, 2, true, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xD9, resolve_absolute_y, 2, true, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xC1, resolve_indexed_indirect, 1, false, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    {0xD1, resolve_indirect_indexed, 1, true, OPKIND_READ, apply_cmp, NULL, NULL, NULL, NULL},
+    /* CPX/CPY: real 6502 restricts these to Immediate/Zero Page/Absolute -
+     * no indexed or indirect forms at all (X/Y can't index themselves,
+     * same reasoning as LDX/LDY/STX/STY's own gaps). */
+    {0xE0, resolve_immediate, 1, false, OPKIND_READ, apply_cpx, NULL, NULL, NULL, NULL},
+    {0xE4, resolve_zero_page, 1, false, OPKIND_READ, apply_cpx, NULL, NULL, NULL, NULL},
+    {0xEC, resolve_absolute, 2, false, OPKIND_READ, apply_cpx, NULL, NULL, NULL, NULL},
+    {0xC0, resolve_immediate, 1, false, OPKIND_READ, apply_cpy, NULL, NULL, NULL, NULL},
+    {0xC4, resolve_zero_page, 1, false, OPKIND_READ, apply_cpy, NULL, NULL, NULL, NULL},
+    {0xCC, resolve_absolute, 2, false, OPKIND_READ, apply_cpy, NULL, NULL, NULL, NULL},
+    /* BIT: only Zero Page/Absolute on NMOS 6502 - the Immediate form
+     * ($89) is a 65C02-only addition. */
+    {0x24, resolve_zero_page, 1, false, OPKIND_READ, apply_bit, NULL, NULL, NULL, NULL},
+    {0x2C, resolve_absolute, 2, false, OPKIND_READ, apply_bit, NULL, NULL, NULL, NULL},
 };
 #define OPCODE_TABLE_COUNT (sizeof(OPCODE_TABLE) / sizeof(OPCODE_TABLE[0]))
 
@@ -132,9 +539,44 @@ Cpu6502StepResult cpu6502_step(Cpu6502 *cpu) {
 	}
 	cpu->pc = (uint16_t) (cpu->pc + 1);
 
-	uint16_t address = row->resolve(cpu);
-	uint8_t value = bus_read8(cpu->bus, address);
-	row->apply(cpu, value);
+	if (row->kind == OPKIND_IMPLIED) {
+		row->apply_implied(cpu);
+	} else if (row->kind == OPKIND_BRANCH) {
+		/* The displacement byte must be read from `pc` BEFORE it advances
+		 * past it (same as every other operand byte), but the signed
+		 * offset itself is added to `pc` AFTER that advance - real 6502
+		 * branches are relative to the address of the NEXT instruction,
+		 * not the branch opcode itself. That's why this can't reuse the
+		 * generic resolve-an-address shape every other kind uses: there is
+		 * no memory operand to read/write here at all, just PC arithmetic. */
+		int8_t delta = (int8_t) bus_read8(cpu->bus, cpu->pc);
+		cpu->pc = (uint16_t) (cpu->pc + row->operand_bytes);
+		if (row->condition(cpu)) {
+			cpu->pc = (uint16_t) (cpu->pc + delta);
+		}
+		return CPU6502_OK;
+	} else {
+		uint16_t address = row->resolve(cpu);
+		switch (row->kind) {
+		case OPKIND_READ: {
+			uint8_t value = bus_read8(cpu->bus, address);
+			row->apply(cpu, value);
+			break;
+		}
+		case OPKIND_STORE:
+			bus_write8(cpu->bus, address, row->store_value(cpu));
+			break;
+		case OPKIND_MODIFY: {
+			uint8_t value = bus_read8(cpu->bus, address);
+			uint8_t result = row->modify(cpu, value);
+			bus_write8(cpu->bus, address, result);
+			break;
+		}
+		case OPKIND_IMPLIED:
+		case OPKIND_BRANCH:
+			break; /* unreachable - both handled above */
+		}
+	}
 
 	cpu->pc = (uint16_t) (cpu->pc + row->operand_bytes);
 	return CPU6502_OK;
