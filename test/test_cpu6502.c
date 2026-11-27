@@ -808,6 +808,191 @@ static void test_bit_flags_come_from_memory_not_the_and_result(void) {
 	CHECK((cpu.p & CPU6502_FLAG_V) != 0, "V must come from bit 6 of the memory byte, not the AND result");
 }
 
+static void test_asl_accumulator_and_memory(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	bus_write8(&m.bus, 0x0010, 0x40);
+	uint8_t program[] = {0x0A, 0x06, 0x10}; /* ASL A, ASL $10 */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.a = 0x81; /* bit 7 set */
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.a == 0x02, "0x81 << 1 should be 0x02");
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "the shifted-out bit 7 should set C");
+
+	cpu6502_step(&cpu);
+	CHECK(bus_read8(&m.bus, 0x0010) == 0x80, "ASL on memory should shift the byte in place");
+	CHECK((cpu.p & CPU6502_FLAG_N) != 0, "0x80 has bit 7 set");
+	CHECK((cpu.p & CPU6502_FLAG_C) == 0, "0x40's bit 7 was clear, so C should clear this time");
+}
+
+static void test_lsr_sets_carry_from_bit0(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0x4A}; /* LSR A */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.a = 0x01;
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.a == 0x00, "0x01 >> 1 should be 0");
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "the shifted-out bit 0 should set C");
+	CHECK((cpu.p & CPU6502_FLAG_Z) != 0, "result 0 should set Z");
+}
+
+static void test_rol_and_ror_use_incoming_carry(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0x2A, 0x6A}; /* ROL A, ROR A */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.a = 0x80;
+	cpu.p = (uint8_t) (CPU6502_FLAG_UNUSED | CPU6502_FLAG_C); /* C set going in */
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.a == 0x01, "ROL should bring the incoming carry into bit 0");
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "the outgoing bit 7 (was set) should set C again");
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.a == 0x80, "ROR should bring the incoming carry into bit 7");
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "the outgoing bit 0 (was set) should set C again");
+}
+
+static void test_nop_just_advances_pc(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0xEA};
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.a = 0x42;
+	cpu.p = CPU6502_FLAG_UNUSED;
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.pc == 0x0201, "NOP should just advance past its own opcode byte");
+	CHECK(cpu.a == 0x42, "NOP should not touch any register");
+	CHECK(cpu.p == CPU6502_FLAG_UNUSED, "NOP should not touch any flag");
+}
+
+static void test_pha_pla_round_trip(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0x48, 0x68}; /* PHA, PLA */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	uint8_t sp_before = cpu.sp;
+	cpu.a = 0x77;
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.sp == (uint8_t) (sp_before - 1), "PHA should decrement SP by one");
+	CHECK(bus_read8(&m.bus, (uint16_t) (0x0100 | sp_before)) == 0x77, "PHA should write A to the stack");
+
+	cpu.a = 0x00;
+	cpu6502_step(&cpu);
+	CHECK(cpu.a == 0x77, "PLA should restore A from the stack");
+	CHECK(cpu.sp == sp_before, "PLA should bring SP back to where it started");
+	CHECK((cpu.p & CPU6502_FLAG_Z) == 0, "PLA should update Z/N like a load - 0x77 is nonzero");
+}
+
+static void test_php_plp_round_trip_forces_bit5(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0x08, 0x28}; /* PHP, PLP */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.p = (uint8_t) (CPU6502_FLAG_UNUSED | CPU6502_FLAG_C | CPU6502_FLAG_N);
+
+	cpu6502_step(&cpu); /* PHP */
+	cpu.p = CPU6502_FLAG_UNUSED; /* clobber flags directly (not via another stack op) before restoring */
+	cpu6502_step(&cpu); /* PLP */
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "PLP should restore C");
+	CHECK((cpu.p & CPU6502_FLAG_N) != 0, "PLP should restore N");
+	CHECK((cpu.p & CPU6502_FLAG_UNUSED) != 0, "bit 5 is hardwired to 1, forced regardless of what was pulled");
+}
+
+static void test_jmp_absolute(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t program[] = {0x4C, 0x00, 0x03}; /* JMP $0300 */
+	cpu6502_load(&m.bus, 0x0200, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0200);
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.pc == 0x0300, "JMP absolute should jump straight to the operand address");
+}
+
+static void test_jmp_indirect_page_wrap_bug(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	/* Pointer sits at $02FF - the low byte of the FETCHED pointer, not the
+	 * low byte of the target. Real NMOS bug: the high byte of the pointer
+	 * wraps to $0200, not $0300. */
+	bus_write8(&m.bus, 0x02FF, 0x34);
+	bus_write8(&m.bus, 0x0200, 0x12); /* wrong page on purpose - the bug */
+	bus_write8(&m.bus, 0x0300, 0x99); /* what a non-buggy read would have used instead */
+	uint8_t program[] = {0x6C, 0xFF, 0x02}; /* JMP ($02FF) */
+	cpu6502_load(&m.bus, 0x0400, program, sizeof(program));
+	machine_boot(&m, &cpu, 0x0400);
+
+	cpu6502_step(&cpu);
+	CHECK(cpu.pc == 0x1234, "JMP (Indirect) must reproduce the NMOS page-wrap bug, not read $0300");
+}
+
+static void test_jsr_rts_round_trip(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t caller[] = {0x20, 0x00, 0x03}; /* JSR $0300 */
+	uint8_t callee[] = {0x60}; /* RTS */
+	cpu6502_load(&m.bus, 0x0200, caller, sizeof(caller));
+	cpu6502_load(&m.bus, 0x0300, callee, sizeof(callee));
+	machine_boot(&m, &cpu, 0x0200);
+	uint8_t sp_before = cpu.sp;
+
+	cpu6502_step(&cpu); /* JSR */
+	CHECK(cpu.pc == 0x0300, "JSR should jump to the subroutine");
+	CHECK(cpu.sp == (uint8_t) (sp_before - 2), "JSR should push a 2-byte return address");
+
+	cpu6502_step(&cpu); /* RTS */
+	CHECK(cpu.pc == 0x0203, "RTS should return to the instruction right after the 3-byte JSR");
+	CHECK(cpu.sp == sp_before, "RTS should bring SP back to where it started");
+}
+
+static void test_brk_rti_round_trip(void) {
+	static TestMachine m;
+	Cpu6502 cpu;
+	machine_init(&m);
+	uint8_t vector[2] = {0x00, 0x04}; /* IRQ vector -> $0400 */
+	cpu6502_load(&m.bus, CPU6502_VECTOR_IRQ, vector, sizeof(vector));
+	uint8_t at_0200[] = {0x00, 0x00}; /* BRK + its conventional padding byte */
+	uint8_t handler[] = {0x40}; /* RTI */
+	cpu6502_load(&m.bus, 0x0200, at_0200, sizeof(at_0200));
+	cpu6502_load(&m.bus, 0x0400, handler, sizeof(handler));
+	machine_boot(&m, &cpu, 0x0200);
+	cpu.p = (uint8_t) (CPU6502_FLAG_UNUSED | CPU6502_FLAG_C | CPU6502_FLAG_N); /* I clear going in */
+	uint8_t sp_before = cpu.sp;
+
+	cpu6502_step(&cpu); /* BRK */
+	CHECK(cpu.pc == 0x0400, "BRK should jump through the IRQ vector");
+	CHECK((cpu.p & CPU6502_FLAG_I) != 0, "BRK should set I");
+	CHECK(cpu.sp == (uint8_t) (sp_before - 3), "BRK should push a 2-byte return address plus status");
+
+	cpu6502_step(&cpu); /* RTI */
+	CHECK(cpu.pc == 0x0202, "RTI should resume 2 bytes past the original BRK, skipping its padding byte");
+	CHECK(cpu.sp == sp_before, "RTI should bring SP back to where it started");
+	CHECK((cpu.p & CPU6502_FLAG_C) != 0, "RTI should restore C");
+	CHECK((cpu.p & CPU6502_FLAG_N) != 0, "RTI should restore N");
+	CHECK((cpu.p & CPU6502_FLAG_I) == 0, "RTI should restore I to its pre-BRK (clear) state");
+}
+
 static void test_illegal_opcode_does_not_advance_pc(void) {
 	static TestMachine m;
 	Cpu6502 cpu;
@@ -870,6 +1055,16 @@ int main(void) {
 	test_cmp_equal_and_less_than();
 	test_cpx_and_cpy();
 	test_bit_flags_come_from_memory_not_the_and_result();
+	test_asl_accumulator_and_memory();
+	test_lsr_sets_carry_from_bit0();
+	test_rol_and_ror_use_incoming_carry();
+	test_nop_just_advances_pc();
+	test_pha_pla_round_trip();
+	test_php_plp_round_trip_forces_bit5();
+	test_jmp_absolute();
+	test_jmp_indirect_page_wrap_bug();
+	test_jsr_rts_round_trip();
+	test_brk_rti_round_trip();
 	test_illegal_opcode_does_not_advance_pc();
 
 	if (failures == 0) {

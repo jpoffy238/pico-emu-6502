@@ -33,13 +33,27 @@ typedef uint16_t (*AddrResolver)(Cpu6502 *cpu);
  * separately from its own TableInstruction for the same reason (see
  * cpu6502_step()'s own comment on it) - a relative branch's one operand
  * byte is a signed displacement applied to PC itself, not an address to
- * read/write/modify through. */
+ * read/write/modify through. CONTROL is a sixth shape for the same reason
+ * the Java project hand-wrote JMP/JSR/RTS/RTI/BRK entirely outside its own
+ * TableInstruction: each needs genuinely bespoke PC/stack arithmetic (an
+ * absolute jump, a push-then-jump, a pull-then-jump-plus-one, a full
+ * software-interrupt stack frame) that doesn't fit any addressing-mode
+ * shape above. A CONTROL row's function (stored in the same slot IMPLIED
+ * uses - the signature is identical) owns `pc` completely, including
+ * fetching any operand bytes itself, so cpu6502_step() skips its own
+ * trailing operand-byte advance for this kind, same as it already does
+ * for BRANCH. MODIFY also gets one extra wrinkle here: when `resolve` is
+ * NULL on a MODIFY row, it's an Accumulator-mode shift/rotate (ASL/LSR/
+ * ROL/ROR have both a memory form and an Accumulator form) - operates on
+ * `cpu->a` directly, no bus access at all, mirroring the Java project's
+ * own `mode == ACCUMULATOR` special case inside its MODIFY branch. */
 typedef enum {
 	OPKIND_READ,
 	OPKIND_STORE,
 	OPKIND_MODIFY,
 	OPKIND_IMPLIED,
 	OPKIND_BRANCH,
+	OPKIND_CONTROL,
 } OpcodeKind;
 
 typedef struct {
@@ -51,7 +65,7 @@ typedef struct {
 	void (*apply)(Cpu6502 *cpu, uint8_t value); /* OPKIND_READ only */
 	uint8_t (*store_value)(Cpu6502 *cpu); /* OPKIND_STORE only */
 	uint8_t (*modify)(Cpu6502 *cpu, uint8_t value); /* OPKIND_MODIFY only */
-	void (*apply_implied)(Cpu6502 *cpu); /* OPKIND_IMPLIED only */
+	void (*apply_implied)(Cpu6502 *cpu); /* OPKIND_IMPLIED and OPKIND_CONTROL - same signature, reused */
 	bool (*condition)(Cpu6502 *cpu); /* OPKIND_BRANCH only - true means take the branch */
 } OpcodeRow;
 
@@ -69,6 +83,33 @@ static uint16_t read16_zp(Cpu6502 *cpu, uint8_t zp) {
 	uint8_t lo = bus_read8(cpu->bus, zp);
 	uint8_t hi = bus_read8(cpu->bus, (uint8_t) (zp + 1));
 	return (uint16_t) ((hi << 8) | lo);
+}
+
+/* The stack always lives in page 1 ($0100-$01FF); SP is just an 8-bit
+ * offset into it. Push writes at the current SP then decrements; pull
+ * increments SP then reads - mirrors the Java project's own CPU.push()/
+ * pull() exactly. Used by PHA/PHP/PLA/PLP and by the CONTROL-kind
+ * JSR/RTS/BRK/RTI below. */
+/* JMP (Indirect)'s own famous NMOS bug, reproduced deliberately: if the
+ * pointer address's low byte is $FF, the high byte is fetched from the
+ * SAME page's $00 (wrapping), not the next page's $00 as a naive
+ * read16_abs would. Fixed on 65C02, but this project targets real NMOS
+ * behavior - only JMP ($6C) ever reads a pointer this way. */
+static uint16_t read16_abs_page_wrap_bug(Cpu6502 *cpu, uint16_t at) {
+	uint8_t lo = bus_read8(cpu->bus, at);
+	uint16_t hi_addr = (uint16_t) ((at & 0xFF00) | ((at + 1) & 0x00FF));
+	uint8_t hi = bus_read8(cpu->bus, hi_addr);
+	return (uint16_t) ((hi << 8) | lo);
+}
+
+static void push8(Cpu6502 *cpu, uint8_t value) {
+	bus_write8(cpu->bus, (uint16_t) (0x0100 | cpu->sp), value);
+	cpu->sp = (uint8_t) (cpu->sp - 1);
+}
+
+static uint8_t pull8(Cpu6502 *cpu) {
+	cpu->sp = (uint8_t) (cpu->sp + 1);
+	return bus_read8(cpu->bus, (uint16_t) (0x0100 | cpu->sp));
 }
 
 static uint16_t resolve_immediate(Cpu6502 *cpu) {
@@ -335,6 +376,142 @@ static void apply_bit(Cpu6502 *cpu, uint8_t value) {
 	}
 }
 
+/* Shift/rotate family - each sets C from the bit that gets shifted OUT,
+ * and N/Z from the result, same as every other MODIFY. ROL/ROR also pull
+ * the INCOMING bit from the current C (a rotate, not a plain shift) -
+ * that's the one real difference from ASL/LSR. */
+static uint8_t modify_asl(Cpu6502 *cpu, uint8_t value) {
+	bool carry_out = (value & 0x80) != 0;
+	uint8_t result = (uint8_t) (value << 1);
+	if (carry_out) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+static uint8_t modify_lsr(Cpu6502 *cpu, uint8_t value) {
+	bool carry_out = (value & 0x01) != 0;
+	uint8_t result = (uint8_t) (value >> 1);
+	if (carry_out) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+static uint8_t modify_rol(Cpu6502 *cpu, uint8_t value) {
+	uint8_t carry_in = (cpu->p & CPU6502_FLAG_C) ? 1 : 0;
+	bool carry_out = (value & 0x80) != 0;
+	uint8_t result = (uint8_t) ((value << 1) | carry_in);
+	if (carry_out) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+static uint8_t modify_ror(Cpu6502 *cpu, uint8_t value) {
+	uint8_t carry_in = (uint8_t) ((cpu->p & CPU6502_FLAG_C) ? 0x80 : 0);
+	bool carry_out = (value & 0x01) != 0;
+	uint8_t result = (uint8_t) ((value >> 1) | carry_in);
+	if (carry_out) {
+		cpu->p |= CPU6502_FLAG_C;
+	} else {
+		cpu->p &= (uint8_t) ~CPU6502_FLAG_C;
+	}
+	cpu6502_update_nz(cpu, result);
+	return result;
+}
+
+static void do_nothing(Cpu6502 *cpu) { /* NOP */
+	(void) cpu;
+}
+
+/* PHA/PLA affect A the same way a load would (PLA updates N/Z); PHP/PLP
+ * never touch N/Z themselves - they move the WHOLE status byte. Both
+ * pushes force bits 4 (B) and 5 (unused) to 1 - on real hardware, bit 5 is
+ * hardwired and B is only ever 0 when a genuine NMI/IRQ (not software)
+ * pushed the status, which can't happen via PHP. PLP forces bit 5 back to
+ * 1 regardless of what was pulled, for the same hardwired reason. */
+static void push_a(Cpu6502 *cpu) { /* PHA */
+	push8(cpu, cpu->a);
+}
+
+static void push_status(Cpu6502 *cpu) { /* PHP */
+	push8(cpu, (uint8_t) (cpu->p | CPU6502_FLAG_B | CPU6502_FLAG_UNUSED));
+}
+
+static void pull_a(Cpu6502 *cpu) { /* PLA */
+	cpu->a = pull8(cpu);
+	cpu6502_update_nz(cpu, cpu->a);
+}
+
+static void pull_status(Cpu6502 *cpu) { /* PLP */
+	cpu->p = (uint8_t) (pull8(cpu) | CPU6502_FLAG_UNUSED);
+}
+
+/* CONTROL-kind functions - each owns `pc` (and the stack, where relevant)
+ * completely; see OpcodeKind's own comment for why these can't fit any
+ * other shape. `cpu->pc` is already past the opcode byte when each of
+ * these runs (cpu6502_step()'s common prologue), pointing at the first
+ * operand byte, same starting point every AddrResolver gets. */
+static void control_jmp_absolute(Cpu6502 *cpu) { /* JMP $4C */
+	cpu->pc = read16_abs(cpu, cpu->pc);
+}
+
+static void control_jmp_indirect(Cpu6502 *cpu) { /* JMP $6C */
+	uint16_t pointer = read16_abs(cpu, cpu->pc);
+	cpu->pc = read16_abs_page_wrap_bug(cpu, pointer);
+}
+
+static void control_jsr(Cpu6502 *cpu) { /* JSR $20 */
+	uint16_t target = read16_abs(cpu, cpu->pc);
+	/* JSR pushes the address of its OWN last byte, not the address of the
+	 * next instruction - `cpu->pc` currently points at the low operand
+	 * byte, so the high operand byte (the instruction's last byte) is at
+	 * `cpu->pc + 1`. RTS undoes this with its own matching +1. */
+	uint16_t return_address = (uint16_t) (cpu->pc + 1);
+	push8(cpu, (uint8_t) (return_address >> 8));
+	push8(cpu, (uint8_t) (return_address & 0xFF));
+	cpu->pc = target;
+}
+
+static void control_rts(Cpu6502 *cpu) { /* RTS $60 */
+	uint8_t lo = pull8(cpu);
+	uint8_t hi = pull8(cpu);
+	uint16_t return_address = (uint16_t) ((hi << 8) | lo);
+	cpu->pc = (uint16_t) (return_address + 1);
+}
+
+static void control_brk(Cpu6502 *cpu) { /* BRK $00 */
+	/* Real hardware increments PC one extra time here, skipping a padding/
+	 * signature byte after the opcode - BRK is conventionally treated as
+	 * a 2-byte instruction for exactly this reason, even though nothing
+	 * about its own behavior reads that second byte. */
+	cpu->pc = (uint16_t) (cpu->pc + 1);
+	push8(cpu, (uint8_t) (cpu->pc >> 8));
+	push8(cpu, (uint8_t) (cpu->pc & 0xFF));
+	push8(cpu, (uint8_t) (cpu->p | CPU6502_FLAG_B | CPU6502_FLAG_UNUSED));
+	cpu->p |= CPU6502_FLAG_I;
+	cpu->pc = read16_abs(cpu, CPU6502_VECTOR_IRQ);
+}
+
+static void control_rti(Cpu6502 *cpu) { /* RTI $40 */
+	cpu->p = (uint8_t) (pull8(cpu) | CPU6502_FLAG_UNUSED);
+	uint8_t lo = pull8(cpu);
+	uint8_t hi = pull8(cpu);
+	/* Unlike RTS, no +1 here - BRK/a real hardware interrupt already
+	 * pushed the exact address execution should resume at. */
+	cpu->pc = (uint16_t) ((hi << 8) | lo);
+}
+
 /* Branch conditions - each pair tests the opposite sense of the same bit. */
 static bool cond_pl(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_N) == 0; } /* BPL */
 static bool cond_mi(Cpu6502 *cpu) { return (cpu->p & CPU6502_FLAG_N) != 0; } /* BMI */
@@ -496,6 +673,45 @@ static const OpcodeRow OPCODE_TABLE[] = {
      * ($89) is a 65C02-only addition. */
     {0x24, resolve_zero_page, 1, false, OPKIND_READ, apply_bit, NULL, NULL, NULL, NULL},
     {0x2C, resolve_absolute, 2, false, OPKIND_READ, apply_bit, NULL, NULL, NULL, NULL},
+    /* Shift/rotate - Accumulator form has resolve==NULL (operates on A
+     * directly, see OpcodeKind's own comment); memory forms reuse the
+     * same resolvers INC/DEC already needed. No 65C02-only Indirect form. */
+    {0x0A, NULL, 0, false, OPKIND_MODIFY, NULL, NULL, modify_asl, NULL, NULL}, /* ASL A */
+    {0x06, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_asl, NULL, NULL},
+    {0x16, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_asl, NULL, NULL},
+    {0x0E, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_asl, NULL, NULL},
+    {0x1E, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_asl, NULL, NULL},
+    {0x4A, NULL, 0, false, OPKIND_MODIFY, NULL, NULL, modify_lsr, NULL, NULL}, /* LSR A */
+    {0x46, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_lsr, NULL, NULL},
+    {0x56, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_lsr, NULL, NULL},
+    {0x4E, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_lsr, NULL, NULL},
+    {0x5E, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_lsr, NULL, NULL},
+    {0x2A, NULL, 0, false, OPKIND_MODIFY, NULL, NULL, modify_rol, NULL, NULL}, /* ROL A */
+    {0x26, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_rol, NULL, NULL},
+    {0x36, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_rol, NULL, NULL},
+    {0x2E, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_rol, NULL, NULL},
+    {0x3E, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_rol, NULL, NULL},
+    {0x6A, NULL, 0, false, OPKIND_MODIFY, NULL, NULL, modify_ror, NULL, NULL}, /* ROR A */
+    {0x66, resolve_zero_page, 1, false, OPKIND_MODIFY, NULL, NULL, modify_ror, NULL, NULL},
+    {0x76, resolve_zero_page_x, 1, false, OPKIND_MODIFY, NULL, NULL, modify_ror, NULL, NULL},
+    {0x6E, resolve_absolute, 2, false, OPKIND_MODIFY, NULL, NULL, modify_ror, NULL, NULL},
+    {0x7E, resolve_absolute_x, 2, false, OPKIND_MODIFY, NULL, NULL, modify_ror, NULL, NULL},
+    /* NOP and the stack ops - all IMPLIED. */
+    {0xEA, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, do_nothing, NULL}, /* NOP */
+    {0x48, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, push_a, NULL}, /* PHA */
+    {0x08, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, push_status, NULL}, /* PHP */
+    {0x68, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, pull_a, NULL}, /* PLA */
+    {0x28, NULL, 0, false, OPKIND_IMPLIED, NULL, NULL, NULL, pull_status, NULL}, /* PLP */
+    /* Control flow - CONTROL kind, each owns pc (and the stack, where
+     * relevant) completely; see control_jsr's own comment for the real
+     * off-by-one JSR/RTS share, and control_jmp_indirect's for the NMOS
+     * page-wrap bug JMP (Indirect) reproduces on purpose. */
+    {0x4C, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_jmp_absolute, NULL},
+    {0x6C, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_jmp_indirect, NULL},
+    {0x20, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_jsr, NULL},
+    {0x60, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_rts, NULL},
+    {0x00, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_brk, NULL},
+    {0x40, NULL, 0, false, OPKIND_CONTROL, NULL, NULL, NULL, control_rti, NULL},
 };
 #define OPCODE_TABLE_COUNT (sizeof(OPCODE_TABLE) / sizeof(OPCODE_TABLE[0]))
 
@@ -541,6 +757,15 @@ Cpu6502StepResult cpu6502_step(Cpu6502 *cpu) {
 
 	if (row->kind == OPKIND_IMPLIED) {
 		row->apply_implied(cpu);
+	} else if (row->kind == OPKIND_CONTROL) {
+		/* Reuses the apply_implied slot (identical signature) - the
+		 * function owns pc completely, including any operand bytes, so
+		 * skip the generic trailing advance entirely, same as BRANCH. */
+		row->apply_implied(cpu);
+		return CPU6502_OK;
+	} else if (row->kind == OPKIND_MODIFY && row->resolve == NULL) {
+		/* Accumulator-mode shift/rotate - see OpcodeKind's own comment. */
+		cpu->a = row->modify(cpu, cpu->a);
 	} else if (row->kind == OPKIND_BRANCH) {
 		/* The displacement byte must be read from `pc` BEFORE it advances
 		 * past it (same as every other operand byte), but the signed
@@ -574,7 +799,8 @@ Cpu6502StepResult cpu6502_step(Cpu6502 *cpu) {
 		}
 		case OPKIND_IMPLIED:
 		case OPKIND_BRANCH:
-			break; /* unreachable - both handled above */
+		case OPKIND_CONTROL:
+			break; /* unreachable - all handled above */
 		}
 	}
 
