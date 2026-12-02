@@ -2,12 +2,12 @@
  * UART0/UART1, then run the real 6502 core (cpu6502.c) against the Java
  * project's own MONITOR.asm (copied verbatim - see that file's own
  * header) running on this port's bios.asm (real console I/O via
- * ConsoleUart; real disk I/O via a second ConsoleUart wired to UART1,
- * talking to disk_server.py on the Raspberry Pi; VIDEO_INIT/GOTOXY stay
- * stubbed, no video hardware exists on this port) and bdos_stub.asm
- * (BDOS_FIND_FILE always "not found", so the B boot command fails the
- * same graceful way it already does for a genuinely missing file).
- * Nothing here is host-testable - that's the whole reason
+ * ConsoleUart; real disk I/O via a register-mapped FloppyUartDevice
+ * wired to UART1, talking to disk_server.py on the Raspberry Pi;
+ * VIDEO_INIT/GOTOXY stay stubbed, no video hardware exists on this port)
+ * and bdos_stub.asm (BDOS_FIND_FILE always "not found", so the B boot
+ * command fails the same graceful way it already does for a genuinely
+ * missing file). Nothing here is host-testable - that's the whole reason
  * pico-emu-board/pico-emu-common's own logic is split out into pieces
  * that ARE, with this file being the one place that wires real hardware
  * to them. */
@@ -18,6 +18,7 @@
 #include "cpu6502.h"
 #include "pico_emu/bus.h"
 #include "pico_emu/console_uart.h"
+#include "pico_emu/floppy_uart_device.h"
 #include "pico_emu/ram_device.h"
 
 #include "bios_program.h"
@@ -27,15 +28,15 @@
 #define RAM_SIZE 0x10000
 static uint8_t ram_backing[RAM_SIZE];
 
-/* Matches bios.asm's own CONSOLE_STATUS/CONSOLE_DATA/DISK_STATUS/
- * DISK_DATA EQU values - keep in sync if either side changes. The 6502
- * has no separate I/O space (no IN/OUT-equivalent instructions), so
- * these are plain memory-mapped ranges, not a port_bus the way
- * pico-emu-z80 needs. */
+/* Matches bios.asm's own CONSOLE_STATUS/CONSOLE_DATA and FD_STATUS/
+ * FD_TRACK/FD_SECTOR/FD_DATA/FD_DRIVE EQU values - keep in sync if
+ * either side changes. The 6502 has no separate I/O space (no
+ * IN/OUT-equivalent instructions), so these are plain memory-mapped
+ * ranges, not a port_bus the way pico-emu-z80 needs. */
 #define CONSOLE_UART_BASE 0x9000
 #define CONSOLE_UART_END 0x9001
-#define DISK_UART_BASE 0x9002
-#define DISK_UART_END 0x9003
+#define FLOPPY_BASE 0x9002
+#define FLOPPY_END 0x9006
 
 /* Plain boot-progress logging straight to the real UART console, same
  * pattern as pico-emu-z80/firmware/main.c's own log_str(). */
@@ -74,15 +75,16 @@ int main(void) {
 	    .ctx = &uart_console,
 	});
 
-	/* A second, independent UART/ConsoleUart pair for the disk link -
-	 * same register contract as the console one, just wired to UART1/
-	 * GP4/GP5 instead, talking to disk_server.py on the Raspberry Pi
-	 * (see that script's own header for the protocol bios.asm speaks
-	 * over it). */
+	/* A second, independent UART wired to UART1/GP4/GP5 carries the real
+	 * disk link - FloppyUartDevice exposes it to the 6502 core as plain
+	 * memory-mapped Status/Track/Sector/Data/Drive registers (see that
+	 * device's own header for why, and disk_server.py's header for the
+	 * wire protocol it speaks on the Pi end - bios.asm itself never sees
+	 * any of that, just the registers). */
 	UartConsole disk_uart;
 	uart_console_init(&disk_uart, uart1, DISK_UART_TX_GPIO, DISK_UART_RX_GPIO, DISK_UART_BAUD_RATE);
-	ConsoleUart disk_console_uart;
-	console_uart_init(&disk_console_uart, (UartBackend) {
+	FloppyUartDevice floppy;
+	floppy_uart_device_init(&floppy, (UartBackend) {
 	    .tx_byte = uart_console_tx_byte,
 	    .rx_ready = uart_console_rx_ready,
 	    .rx_byte = uart_console_rx_byte,
@@ -102,7 +104,7 @@ int main(void) {
 	Bus bus;
 	bus_init(&bus);
 	bus_attach(&bus, (AddressRange) {CONSOLE_UART_BASE, CONSOLE_UART_END}, &console_uart.device);
-	bus_attach(&bus, (AddressRange) {DISK_UART_BASE, DISK_UART_END}, &disk_console_uart.device);
+	bus_attach(&bus, (AddressRange) {FLOPPY_BASE, FLOPPY_END}, &floppy.device);
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
 
 	cpu6502_load(&bus, BIOS_PROGRAM_LOAD_ADDR, bios_program, BIOS_PROGRAM_LEN);

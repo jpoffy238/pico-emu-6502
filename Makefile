@@ -50,6 +50,7 @@ FW_SRC := firmware/main.c \
 	$(BOARD_DIR)/vendor/hardware_gpio/gpio.c $(BOARD_DIR)/vendor/hardware_clocks/clocks.c \
 	$(BOARD_DIR)/vendor/hardware_uart/uart.c \
 	$(COMMON_DIR)/src/bus.c $(COMMON_DIR)/src/ram_device.c $(COMMON_DIR)/src/console_uart.c \
+	$(COMMON_DIR)/src/floppy_uart_device.c \
 	$(SRC)
 FW_OBJ := $(patsubst %,$(FW_BUILD_DIR)/%.o,$(notdir $(FW_SRC)))
 
