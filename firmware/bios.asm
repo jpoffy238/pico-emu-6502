@@ -2,12 +2,10 @@
 ;; BIOS.asm (modules/cpu/6502/src/main/asm/BIOS.asm) - same frozen jump-
 ;; table ABI (addresses and calling convention copied exactly from that
 ;; file's own header comment), so monitor.asm (copied verbatim from there)
-;; needs zero changes. Only PUTCH/GETCH are real; everything disk/video-
-;; related is a safe stub, since neither exists on this port yet - see
-;; that file's own header comment on which stub shapes are actually safe
-;; (none of SELECT/RESTORE/FORMAT_TRACK/WRITE_SECTOR ever check a return
-;; value; VIDEO_INIT/GOTOXY are called at most once and GOTOXY never at
-;; all).
+;; needs zero changes. PUTCH/GETCH/SELECT/RESTORE/READ_SECTOR/
+;; WRITE_SECTOR/FORMAT_TRACK are all real now; VIDEO_INIT/GOTOXY stay
+;; stubbed - no video hardware exists on this port, and GOTOXY is never
+;; even called by monitor.asm.
 CPU 6502
 OUTPUT HEX
 
@@ -17,25 +15,44 @@ CONSOLE_STATUS = $9000
 CONSOLE_DATA   = $9001
 STATUS_RX_READY = $01
 
+;; A second ConsoleUart instance (same register contract, see
+;; main.c) wired to UART1/GP4/GP5 instead of UART0/GP0/GP1 - the real
+;; disk link, talking to disk_server.py on the Raspberry Pi. See that
+;; script's own header for the 5-command protocol this implements.
+DISK_STATUS = $9002
+DISK_DATA   = $9003
+
+CMD_SELECT  = $01
+CMD_RESTORE = $02
+CMD_READ    = $03
+CMD_WRITE   = $04
+CMD_FORMAT  = $05
+
 ;; monitor.asm's own zero-page ADDRLO/ADDRHI (parsed destination address),
 ;; reused here exactly as BIOS_READ_SECTOR's calling convention documents.
 ADDRLO = $01
 ADDRHI = $02
+
+;; Disk-protocol scratch, zero page - free past monitor.asm's own highest
+;; byte (EXEC_RTS, $08). DISK_PARAM holds whichever of sector/fill byte
+;; the current command needs (the two are never live at the same time).
+DISK_TRACK = $09
+DISK_PARAM = $0A
 
 	* = $F000
 	JMP DO_PUTCH
 	* = $F003
 	JMP DO_GETCH
 	* = $F006
-	RTS			;; BIOS_SELECT - no real drive to select yet
+	JMP DO_SELECT
 	* = $F009
 	JMP DO_READ_SECTOR
 	* = $F00C
-	RTS			;; BIOS_WRITE_SECTOR - no real disk to write to yet
+	JMP DO_WRITE_SECTOR
 	* = $F00F
-	RTS			;; BIOS_FORMAT_TRACK - no real disk to format yet
+	JMP DO_FORMAT_TRACK
 	* = $F012
-	RTS			;; BIOS_RESTORE - no real drive to home yet
+	JMP DO_RESTORE
 	* = $F015
 	RTS			;; BIOS_VIDEO_INIT - no video hardware yet
 	* = $F018
@@ -66,15 +83,86 @@ DO_GETCH LDA CONSOLE_STATUS
 	LDA CONSOLE_DATA
 	RTS
 
-;; Fills the 128-byte destination with a fixed placeholder byte (CP/M's
-;; own "empty" convention elsewhere in this codebase, see monitor.asm's
-;; DI_FORMAT) instead of leaving whatever was already in memory - so a D
-;; dump after an L visibly shows placeholder content, not silently stale
-;; bytes. Track/sector (A/X) are ignored - every "sector" reads the same.
-DO_READ_SECTOR LDY #0
-DRS_LOOP LDA #$E5
+;; ---- send one byte (A) to the disk UART ----
+DISK_PUT STA DISK_DATA
+	RTS
+
+;; ---- block until a byte is ready on the disk UART, return it in A.
+;;      Same shape as DO_GETCH's console-link polling loop. See board.h's
+;;      own DISK_UART_BAUD_RATE comment for why this link runs at 9600,
+;;      not 115200 - this loop (interpreted, not real hardware) can't
+;;      reliably keep up with the UART's 32-byte hardware RX FIFO at the
+;;      faster rate. ----
+DISK_GET LDA DISK_STATUS
+	AND #STATUS_RX_READY
+	BEQ DISK_GET
+	LDA DISK_DATA
+	RTS
+
+;; ---- A = drive (0-7). Every response is a single status byte - see
+;;      disk_server.py's own protocol comment - read and discarded here,
+;;      same as the real calling convention (no return value). ----
+DO_SELECT PHA			;; A holds the drive number on entry
+	LDA #CMD_SELECT
+	JSR DISK_PUT
+	PLA
+	JSR DISK_PUT
+	JSR DISK_GET		;; status, ignored
+	RTS
+
+;; ---- no parameters. ----
+DO_RESTORE LDA #CMD_RESTORE
+	JSR DISK_PUT
+	JSR DISK_GET		;; status, ignored
+	RTS
+
+;; ---- A = track, X = sector, ADDRLO/ADDRHI = destination. The response
+;;      is always status + 128 data bytes, even on error (disk_server.py
+;;      sends 128 filler bytes then), so this never needs to branch on
+;;      response length. ----
+DO_READ_SECTOR STA DISK_TRACK
+	STX DISK_PARAM
+	LDA #CMD_READ
+	JSR DISK_PUT
+	LDA DISK_TRACK
+	JSR DISK_PUT
+	LDA DISK_PARAM
+	JSR DISK_PUT
+	JSR DISK_GET		;; status, ignored
+	LDY #0
+DRS_LOOP JSR DISK_GET
 	STA (ADDRLO),Y
 	INY
 	CPY #128
 	BNE DRS_LOOP
+	RTS
+
+;; ---- A = track, X = sector, ADDRLO/ADDRHI = source. ----
+DO_WRITE_SECTOR STA DISK_TRACK
+	STX DISK_PARAM
+	LDA #CMD_WRITE
+	JSR DISK_PUT
+	LDA DISK_TRACK
+	JSR DISK_PUT
+	LDA DISK_PARAM
+	JSR DISK_PUT
+	LDY #0
+DWS_LOOP LDA (ADDRLO),Y
+	JSR DISK_PUT
+	INY
+	CPY #128
+	BNE DWS_LOOP
+	JSR DISK_GET		;; status, ignored
+	RTS
+
+;; ---- A = track, X = fill byte. ----
+DO_FORMAT_TRACK STA DISK_TRACK
+	STX DISK_PARAM
+	LDA #CMD_FORMAT
+	JSR DISK_PUT
+	LDA DISK_TRACK
+	JSR DISK_PUT
+	LDA DISK_PARAM
+	JSR DISK_PUT
+	JSR DISK_GET		;; status, ignored
 	RTS

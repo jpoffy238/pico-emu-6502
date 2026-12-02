@@ -1,14 +1,16 @@
 /* Real-hardware smoke test: boot on an actual Pico, bring up clk_sys/
- * UART0, then run the real 6502 core (cpu6502.c) against the Java
+ * UART0/UART1, then run the real 6502 core (cpu6502.c) against the Java
  * project's own MONITOR.asm (copied verbatim - see that file's own
  * header) running on this port's bios.asm (real console I/O via
- * ConsoleUart; disk/video BIOS primitives safely stubbed, since neither
- * exists on this port yet) and bdos_stub.asm (BDOS_FIND_FILE always
- * "not found", so the B boot command fails the same graceful way it
- * already does for a genuinely missing file). Nothing here is host-
- * testable - that's the whole reason pico-emu-board/pico-emu-common's
- * own logic is split out into pieces that ARE, with this file being the
- * one place that wires real hardware to them. */
+ * ConsoleUart; real disk I/O via a second ConsoleUart wired to UART1,
+ * talking to disk_server.py on the Raspberry Pi; VIDEO_INIT/GOTOXY stay
+ * stubbed, no video hardware exists on this port) and bdos_stub.asm
+ * (BDOS_FIND_FILE always "not found", so the B boot command fails the
+ * same graceful way it already does for a genuinely missing file).
+ * Nothing here is host-testable - that's the whole reason
+ * pico-emu-board/pico-emu-common's own logic is split out into pieces
+ * that ARE, with this file being the one place that wires real hardware
+ * to them. */
 #include "board.h"
 #include "hardware/gpio.h"
 #include "uart_console.h"
@@ -25,12 +27,15 @@
 #define RAM_SIZE 0x10000
 static uint8_t ram_backing[RAM_SIZE];
 
-/* Matches bios.asm's own CONSOLE_STATUS/CONSOLE_DATA EQU values - keep
- * in sync if either side changes. The 6502 has no separate I/O space
- * (no IN/OUT-equivalent instructions), so this is a plain memory-mapped
- * range, not a port_bus the way pico-emu-z80 needs. */
+/* Matches bios.asm's own CONSOLE_STATUS/CONSOLE_DATA/DISK_STATUS/
+ * DISK_DATA EQU values - keep in sync if either side changes. The 6502
+ * has no separate I/O space (no IN/OUT-equivalent instructions), so
+ * these are plain memory-mapped ranges, not a port_bus the way
+ * pico-emu-z80 needs. */
 #define CONSOLE_UART_BASE 0x9000
 #define CONSOLE_UART_END 0x9001
+#define DISK_UART_BASE 0x9002
+#define DISK_UART_END 0x9003
 
 /* Plain boot-progress logging straight to the real UART console, same
  * pattern as pico-emu-z80/firmware/main.c's own log_str(). */
@@ -39,20 +44,6 @@ static void log_str(UartConsole *console, const char *s) {
 		uart_console_tx_byte(console, (uint8_t) *s);
 		s++;
 	}
-}
-
-/* Temporary diagnostic: print a label followed by a 16-bit value as 4
- * hex digits - this is the 6502 core's first time ever running on real
- * hardware (previously only host-tested), so when nothing shows up on
- * the console, this is how to see where execution actually goes.
- * Remove once the real prompt shows up. */
-static void log_hex16(UartConsole *console, const char *label, uint16_t value) {
-	static const char hex_digits[] = "0123456789ABCDEF";
-	log_str(console, label);
-	for (int shift = 12; shift >= 0; shift -= 4) {
-		uart_console_tx_byte(console, (uint8_t) hex_digits[(value >> shift) & 0xF]);
-	}
-	log_str(console, "\r\n");
 }
 
 int main(void) {
@@ -83,20 +74,35 @@ int main(void) {
 	    .ctx = &uart_console,
 	});
 
+	/* A second, independent UART/ConsoleUart pair for the disk link -
+	 * same register contract as the console one, just wired to UART1/
+	 * GP4/GP5 instead, talking to disk_server.py on the Raspberry Pi
+	 * (see that script's own header for the protocol bios.asm speaks
+	 * over it). */
+	UartConsole disk_uart;
+	uart_console_init(&disk_uart, uart1, DISK_UART_TX_GPIO, DISK_UART_RX_GPIO, DISK_UART_BAUD_RATE);
+	ConsoleUart disk_console_uart;
+	console_uart_init(&disk_console_uart, (UartBackend) {
+	    .tx_byte = uart_console_tx_byte,
+	    .rx_ready = uart_console_rx_ready,
+	    .rx_byte = uart_console_rx_byte,
+	    .ctx = &disk_uart,
+	});
+
 	RamDevice ram;
 	ram_device_init(&ram, ram_backing, RAM_SIZE);
 
-	/* ConsoleUart's narrow range must be attached before RAM's - bus_attach
-	 * is "first match wins" (see pico_emu/bus.h), and RAM's own range
-	 * covers the entire address space including $9000-$9001. Attached in
-	 * the other order, every read/write to the console silently hits
-	 * plain RAM instead: confirmed on real hardware - PUTCH's writes
-	 * never reached the real UART (no "> " prompt ever appeared) and
-	 * GETCH's status read always saw RAM's zero-initialized byte, so it
-	 * polled forever (PC parked at bios.asm's own BEQ DO_GETCH). */
+	/* Both UART devices' narrow ranges must be attached before RAM's -
+	 * bus_attach is "first match wins" (see pico_emu/bus.h), and RAM's
+	 * own range covers the entire address space. Attached in the other
+	 * order, every read/write to a device would silently hit plain RAM
+	 * instead - confirmed on real hardware for the console UART already
+	 * (see the project memory on this), the exact same mistake just
+	 * waiting to happen again here if the order were ever flipped. */
 	Bus bus;
 	bus_init(&bus);
 	bus_attach(&bus, (AddressRange) {CONSOLE_UART_BASE, CONSOLE_UART_END}, &console_uart.device);
+	bus_attach(&bus, (AddressRange) {DISK_UART_BASE, DISK_UART_END}, &disk_console_uart.device);
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
 
 	cpu6502_load(&bus, BIOS_PROGRAM_LOAD_ADDR, bios_program, BIOS_PROGRAM_LEN);
@@ -106,32 +112,6 @@ int main(void) {
 	Cpu6502 cpu;
 	cpu6502_reset(&cpu, &bus);
 	log_str(&uart_console, "pico-emu-6502: 6502 core running monitor.asm - type away\r\n");
-
-	/* Temporary diagnostic: PC should be 0xF800 (RESET_INIT, read from
-	 * the real $FFFC vector monitor.asm embeds) if cpu6502_reset()
-	 * worked correctly on real hardware. Remove once the real prompt
-	 * shows up. */
-	log_hex16(&uart_console, "pico-emu-6502: PC after reset = 0x", cpu.pc);
-
-	/* Temporary diagnostic: run a generously bounded number of steps
-	 * (RESET_INIT + PROMPT is only ~20 instructions) watching for an
-	 * illegal opcode, which would otherwise manifest as total silence -
-	 * PC never advances past it, so the real loop below would just spin
-	 * forever re-attempting the same bad fetch. Remove once the real
-	 * prompt shows up. */
-	unsigned steps;
-	Cpu6502StepResult result = CPU6502_OK;
-	for (steps = 0; steps < 2000; steps++) {
-		result = cpu6502_step(&cpu);
-		if (result == CPU6502_ILLEGAL_OPCODE) {
-			break;
-		}
-	}
-	log_str(&uart_console, result == CPU6502_ILLEGAL_OPCODE
-	    ? "pico-emu-6502: hit CPU6502_ILLEGAL_OPCODE\r\n"
-	    : "pico-emu-6502: completed 2000 steps with no illegal opcode\r\n");
-	log_hex16(&uart_console, "pico-emu-6502: PC after that = 0x", cpu.pc);
-	log_hex16(&uart_console, "pico-emu-6502: steps taken   = 0x", (uint16_t) steps);
 
 	/* monitor.asm's own GETCH is a software polling loop (bios.asm's
 	 * DO_GETCH), not interrupt-driven - the same staged approach
