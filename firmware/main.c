@@ -5,9 +5,9 @@
  * ConsoleUart; real disk I/O via a register-mapped FloppyUartDevice
  * wired to UART1, talking to disk_server.py on the Raspberry Pi;
  * VIDEO_INIT/GOTOXY stay stubbed, no video hardware exists on this port)
- * and bdos_stub.asm (BDOS_FIND_FILE always "not found", so the B boot
- * command fails the same graceful way it already does for a genuinely
- * missing file). Nothing here is host-testable - that's the whole reason
+ * and the real bdos.c (cl65-compiled, see the firmware Makefile - real
+ * CP/M directory scan/file read, so B actually finds and loads CCP.COM
+ * now). Nothing here is host-testable - that's the whole reason
  * pico-emu-board/pico-emu-common's own logic is split out into pieces
  * that ARE, with this file being the one place that wires real hardware
  * to them. */
@@ -22,7 +22,7 @@
 #include "pico_emu/ram_device.h"
 
 #include "bios_program.h"
-#include "bdos_stub_program.h"
+#include "bdos_program.h"
 #include "monitor_program.h"
 
 #define RAM_SIZE 0x10000
@@ -108,7 +108,7 @@ int main(void) {
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
 
 	cpu6502_load(&bus, BIOS_PROGRAM_LOAD_ADDR, bios_program, BIOS_PROGRAM_LEN);
-	cpu6502_load(&bus, BDOS_STUB_PROGRAM_LOAD_ADDR, bdos_stub_program, BDOS_STUB_PROGRAM_LEN);
+	cpu6502_load(&bus, BDOS_PROGRAM_LOAD_ADDR, bdos_program, BDOS_PROGRAM_LEN);
 	cpu6502_load(&bus, MONITOR_PROGRAM_LOAD_ADDR, monitor_program, MONITOR_PROGRAM_LEN);
 
 	Cpu6502 cpu;

@@ -34,6 +34,12 @@ CROSS_CC := arm-none-eabi-gcc
 CROSS_OBJCOPY := arm-none-eabi-objcopy
 CRASM := crasm
 
+# BDOS (below) is cl65-compiled from the real bdos.c, not hand-assembled -
+# a different toolchain from crasm/the ARM cross-compiler above, needing
+# its own CC65_HOME (lib/include/cfg data cl65 looks up relative to it).
+CC65_HOME ?= $(HOME)/git/cc65
+CL65 := CC65_HOME=$(CC65_HOME) $(CC65_HOME)/bin/cl65
+
 BOARD_DIR := board
 FW_BUILD_DIR := build/firmware
 
@@ -56,19 +62,27 @@ FW_OBJ := $(patsubst %,$(FW_BUILD_DIR)/%.o,$(notdir $(FW_SRC)))
 
 .PHONY: firmware
 
-# Three separately assembled ROMs, same "distinct ROM chips" shape the Java
-# project's own BIOS.asm/MONITOR.asm/bdos.c already use - crasm only emits
-# Intel HEX (never a flat binary, unlike z80-asm), so each needs converting
-# via hex_to_c.py (see that script's own comment) before it can be embedded.
+# Three separately assembled/compiled ROMs, same "distinct ROM chips"
+# shape the Java project's own BIOS.asm/MONITOR.asm/bdos.c already use.
+# bios.asm/monitor.asm are hand-assembled with crasm (Intel HEX only,
+# never a flat binary, unlike z80-asm - needs hex_to_c.py to embed). bdos
+# is the real bdos.c, cl65-compiled (same command line as the Java
+# project's own modules/cpu/6502/src/main/c/Makefile) against bdos.cfg -
+# verbatim from that project (its ZEROPAGE/ROM/WORKRAM layout is a frozen
+# ABI monitor.asm's own DI_BOOT already hardcodes addresses against, not
+# this port's to redesign - see bios_glue.s's own header for what IS
+# ported/trimmed) - which produces a flat binary directly, needing
+# bin_to_c.py (a different converter, raw bytes not Intel HEX) instead.
 $(FW_BUILD_DIR)/bios_program.h: firmware/bios.asm firmware/hex_to_c.py
 	@mkdir -p $(FW_BUILD_DIR)
 	$(CRASM) firmware/bios.asm -o $(FW_BUILD_DIR)/bios.hex -s -x
 	python3 firmware/hex_to_c.py $(FW_BUILD_DIR)/bios.hex bios_program $@
 
-$(FW_BUILD_DIR)/bdos_stub_program.h: firmware/bdos_stub.asm firmware/hex_to_c.py
+$(FW_BUILD_DIR)/bdos_program.h: firmware/bdos.c firmware/bios.h firmware/bdos_jumptable.s firmware/bios_glue.s firmware/bdos.cfg firmware/bin_to_c.py
 	@mkdir -p $(FW_BUILD_DIR)
-	$(CRASM) firmware/bdos_stub.asm -o $(FW_BUILD_DIR)/bdos_stub.hex -s -x
-	python3 firmware/hex_to_c.py $(FW_BUILD_DIR)/bdos_stub.hex bdos_stub_program $@
+	$(CL65) -O -t none -I firmware -C firmware/bdos.cfg -m $(FW_BUILD_DIR)/bdos.map \
+	    -o $(FW_BUILD_DIR)/bdos.bin firmware/bdos.c firmware/bdos_jumptable.s firmware/bios_glue.s
+	python3 firmware/bin_to_c.py $(FW_BUILD_DIR)/bdos.bin 0xA000 bdos_program $@
 
 $(FW_BUILD_DIR)/monitor_program.h: firmware/monitor.asm firmware/hex_to_c.py
 	@mkdir -p $(FW_BUILD_DIR)
@@ -104,7 +118,7 @@ vpath %.c firmware $(BOARD_DIR)/src $(BOARD_DIR)/vendor/hardware_xosc \
 	$(BOARD_DIR)/vendor/hardware_pll $(BOARD_DIR)/vendor/hardware_gpio $(BOARD_DIR)/vendor/hardware_clocks \
 	$(BOARD_DIR)/vendor/hardware_uart $(COMMON_DIR)/src src
 
-$(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_stub_program.h $(FW_BUILD_DIR)/monitor_program.h
+$(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_program.h $(FW_BUILD_DIR)/monitor_program.h
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
 $(FW_BUILD_DIR)/%.c.o: %.c

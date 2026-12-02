@@ -1,9 +1,9 @@
 ;; Copied verbatim from the Java project's own
 ;; modules/cpu/6502/src/main/asm/MONITOR.asm (simpleCPU repo) - no edits.
 ;; Keep in sync by hand if that file ever changes. Runs against this
-;; port's own bios.asm (real PUTCH/GETCH, stubbed disk/video - see that
-;; file's own header) and bdos_stub.asm (BDOS_FIND_FILE always "not
-;; found"), not the Java project's real BIOS.asm/bdos.c.
+;; port's own bios.asm (real PUTCH/GETCH, stubbed video - see that file's
+;; own header) and the real bdos.c (cl65-compiled - see the firmware
+;; Makefile), both talking to real disk hardware now.
 ;;
 ;; One known gap, not fixed by this port: the FAULT vector below ($FFF8)
 ;; is "CPU.VECTOR_FAULT" - a project-specific extension of the *Java*
