@@ -136,3 +136,28 @@ $(FW_BUILD_DIR)/firmware.bin: $(FW_BUILD_DIR)/firmware.elf
 
 $(FW_BUILD_DIR)/firmware.uf2: $(FW_BUILD_DIR)/firmware.bin
 	python3 $(BOARD_DIR)/tools/bin2uf2.py $< $@
+
+# --- Deploy CP/M apps to the Raspberry Pi's disk image ---------------------
+# `make deploy-apps` builds the apps (CCP.COM etc.) with cl65 from the Java
+# project's 6502 Makefile, then runs deploy/deploy-apps.sh, which - only if
+# an app's binary changed since the last deploy - pulls the Pi's live image,
+# applies the changes with the Java CpmDiskTool, and uploads the result to
+# the Pi's drop box (scp only). disk_server.py --incoming verifies it and
+# swaps it in at the next SELECT. See deploy/deploy-apps.sh for config
+# (copy deploy/deploy.conf.example to deploy/deploy.conf). Needs mvn/java and
+# cl65. `make deploy-apps FORCE=1` redeploys everything.
+SIMPLECPU_DIR ?= $(HOME)/git/simpleCPU
+APP_C_DIR := $(SIMPLECPU_DIR)/modules/cpu/6502/src/main/c
+# app binary basename:CP/M name
+APP_LIST := ccp:CCP.COM edit:EDIT.COM hello:HELLO.COM graphics:GRAPHICS.COM
+FORCE ?= 0
+
+.PHONY: apps deploy-apps
+
+apps:
+	$(MAKE) -C $(APP_C_DIR) CC65='CC65_HOME=$(CC65_HOME) $(CC65_HOME)/bin/cl65' \
+	    $(foreach a,$(APP_LIST),$(word 1,$(subst :, ,$(a))).bin)
+
+deploy-apps: apps
+	SIMPLECPU_DIR=$(SIMPLECPU_DIR) deploy/deploy-apps.sh $(if $(filter 1,$(FORCE)),--force) \
+	    $(foreach a,$(APP_LIST),$(word 2,$(subst :, ,$(a)))=$(APP_C_DIR)/$(word 1,$(subst :, ,$(a))).bin)

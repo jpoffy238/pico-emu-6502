@@ -1,0 +1,5 @@
+# Copy to deploy/deploy.conf (git-ignored) and edit.
+PI_HOST=deploy@raspberrypi.local
+PI_IMAGE=/home/pi/disk-images/drive0.img
+PI_INCOMING=/home/pi/incoming
+#PI_SSH_KEY=$HOME/.ssh/pico_deploy
