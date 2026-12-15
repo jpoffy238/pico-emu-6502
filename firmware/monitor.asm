@@ -1,9 +1,11 @@
 ;; Copied verbatim from the Java project's own
 ;; modules/cpu/6502/src/main/asm/MONITOR.asm (simpleCPU repo) - no edits.
 ;; Keep in sync by hand if that file ever changes. Runs against this
-;; port's own bios.asm (real PUTCH/GETCH, stubbed video - see that file's
-;; own header) and the real bdos.c (cl65-compiled - see the firmware
-;; Makefile), both talking to real disk hardware now.
+;; port's own bios.asm (real PUTCH/GETCH, real VIDEO_INIT/GOTOXY via VT100
+;; escapes - see that file's own header) and the real bdos.c (cl65-
+;; compiled - see the firmware Makefile), both talking to real disk
+;; hardware now. monitor.asm itself still never calls VIDEO_INIT/GOTOXY -
+;; those exist for real C programs like EDIT.COM on the disk.
 ;;
 ;; One known gap, not fixed by this port: the FAULT vector below ($FFF8)
 ;; is "CPU.VECTOR_FAULT" - a project-specific extension of the *Java*

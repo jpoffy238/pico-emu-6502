@@ -3,9 +3,14 @@
 ;; table ABI (addresses and calling convention copied exactly from that
 ;; file's own header comment), so monitor.asm (copied verbatim from there)
 ;; needs zero changes. PUTCH/GETCH/SELECT/RESTORE/READ_SECTOR/
-;; WRITE_SECTOR/FORMAT_TRACK are all real now; VIDEO_INIT/GOTOXY stay
-;; stubbed - no video hardware exists on this port, and GOTOXY is never
-;; even called by monitor.asm.
+;; WRITE_SECTOR/FORMAT_TRACK are all real now. VIDEO_INIT/GOTOXY are real
+;; too, but not by emulating the real VideoController hardware (no video
+;; RAM/CRTC exists on this port) - instead they write standard VT100/ANSI
+;; escape sequences straight out the same console UART PUTCH already uses,
+;; since whatever real terminal program is on the other end (minicom/
+;; screen/PuTTY/etc.) already understands them. Needed by real full-screen
+;; C programs like EDIT.COM (modules/cpu/c-shared/edit.c's own gotoxy()-
+;; style calls) - monitor.asm itself still never calls either.
 CPU 6502
 OUTPUT HEX
 
@@ -14,6 +19,24 @@ OUTPUT HEX
 CONSOLE_STATUS = $9000
 CONSOLE_DATA   = $9001
 STATUS_RX_READY = $01
+
+;; edit.c's own arrow/page-key codes (bios.h) - only ever produced by the
+;; Java project's Swing KeyListener there, which has no equivalent here.
+;; DO_GETCH below translates real VT100 escape sequences into these so
+;; edit.c needs no changes at all, same as GOTOXY.
+KEY_UP        = $80
+KEY_DOWN      = $81
+KEY_LEFT      = $82
+KEY_RIGHT     = $83
+KEY_PAGE_UP   = $84
+KEY_PAGE_DOWN = $85
+
+;; GETCH_TRY's bounded-poll iteration count (see its own comment) - tuned
+;; generously past a real escape sequence's own byte-arrival time at this
+;; console's baud rate, nowhere near how long a human pause between
+;; keystrokes takes. Tune on real hardware if arrow keys ever get missed
+;; (too short) or a lone Escape press feels sluggish (too long).
+ESC_TIMEOUT = 10
 
 ;; FloppyUartDevice registers (see pico-emu-common's own
 ;; floppy_uart_device.h) - a real WD179x-style floppy controller wired to
@@ -35,6 +58,18 @@ FD_DRIVE  = $9006
 ADDRLO = $01
 ADDRHI = $02
 
+;; DO_PUTCH's own scratch: tracks whether the last byte sent completed a
+;; line break from a bare CR (1) or a bare LF (2), so a genuine CRLF/LFCR
+;; pair arriving one byte later doesn't get double-counted into two line
+;; breaks - see DO_PUTCH's own header comment. ($03 is GX_COL's, below.)
+PC_NL_STATE = $04
+
+;; DO_GOTOXY's own scratch: stages the column parameter (arrives in X)
+;; while the row is printed first - free zero-page byte, clear of
+;; ADDRLO/ADDRHI above and of bdos.cfg's cc65 ZEROPAGE segment (starts at
+;; $11, used by the separately cl65-compiled bdos.c/bios_glue.s).
+GX_COL = $03
+
 	* = $F000
 	JMP DO_PUTCH
 	* = $F003
@@ -50,9 +85,9 @@ ADDRHI = $02
 	* = $F012
 	JMP DO_RESTORE
 	* = $F015
-	RTS			;; BIOS_VIDEO_INIT - no video hardware yet
+	JMP DO_VIDEO_INIT	;; BIOS_VIDEO_INIT - VT100 clear-screen + home cursor
 	* = $F018
-	RTS			;; BIOS_GOTOXY - never actually called by monitor.asm
+	JMP DO_GOTOXY		;; BIOS_GOTOXY - VT100 CSI cursor-position
 
 	* = $F020
 
@@ -61,22 +96,125 @@ ADDRHI = $02
 ;; position, but a real dumb serial terminal (screen/minicom) needs an
 ;; explicit $0D (CR) too, or the cursor just drops a row without
 ;; returning to column 0 - confirmed on real hardware: every line of H's
-;; output staircased one column further right than the last. Translated
-;; here, at the hardware layer, rather than touching monitor.asm (kept
-;; verbatim) or relying on a particular terminal's own CR-on-LF setting.
-DO_PUTCH CMP #$0A
-	BNE DP_SEND
-	PHA
-	LDA #$0D
+;; output staircased one column further right than the last.
+;;
+;; Also handles the mirror case: edit.c's own save_file() writes bare CR
+;; only between lines ("matching real CP/M text files" - see that file's
+;; own comment), which needs the missing LF injected AFTER it instead.
+;; Confirmed on real hardware via CCP's TYPE command: every line of a
+;; bare-CR file overwrote the one before it, cursor returning to column 0
+;; but never advancing - the same family of bug as the LF case above,
+;; just the opposite byte missing.
+;;
+;; Naively injecting a partner byte for EVERY bare CR and EVERY bare LF
+;; would double up on a file that already has real CRLF (or LFCR) pairs -
+;; each such pair would turn into a CR, an injected LF, THEN the file's
+;; own real LF, producing two line breaks for one. PC_NL_STATE avoids
+;; this: after completing a line break from a bare CR, it remembers to
+;; swallow (not re-complete) an LF arriving immediately next, and
+;; symmetrically for a bare LF swallowing a following CR - exactly the
+;; same CRLF/LFCR pairing edit.c's own line-reading code already performs
+;; when parsing a file back in, just done here one byte at a time on the
+;; way out instead. Any ordinary (non-CR/LF) byte resets the state, since
+;; only an *immediately adjacent* partner byte counts as a pair.
+DO_PUTCH CMP #$0D		;; CR?
+	BEQ DP_CR
+	CMP #$0A		;; LF?
+	BEQ DP_LF
+	LDX #0
+	STX PC_NL_STATE
+	JMP DP_SEND
+DP_CR	LDA PC_NL_STATE
+	CMP #2			;; second half of an LFCR pair already completed?
+	BEQ DP_SWALLOW
+	LDX #1			;; completed via CR - swallow a following LF
+	JMP DP_EMIT_PAIR
+DP_LF	LDA PC_NL_STATE
+	CMP #1			;; second half of a CRLF pair already completed?
+	BEQ DP_SWALLOW
+	LDX #2			;; completed via LF - swallow a following CR
+DP_EMIT_PAIR LDA #$0D
 	STA CONSOLE_DATA
-	PLA
+	LDA #$0A
+	STA CONSOLE_DATA
+	STX PC_NL_STATE
+	RTS
+DP_SWALLOW LDX #0
+	STX PC_NL_STATE
+	RTS
 DP_SEND	STA CONSOLE_DATA
 	RTS
 
+;; ---- A real VT100 terminal sends arrow/page keys as multi-byte escape
+;;      sequences (ESC [ A/B/C/D for up/down/right/left, ESC [ 5 ~ / ESC
+;;      [ 6 ~ for PgUp/PgDn) - translates exactly those 6 into edit.c's
+;;      own KEY_* codes above. Anything else starting with ESC (including
+;;      a lone Escape press, or an unrecognized sequence) just falls back
+;;      to returning its own last byte - this is a minimal translator for
+;;      what edit.c actually uses, not a full VT100 input parser. ----
 DO_GETCH LDA CONSOLE_STATUS
 	AND #STATUS_RX_READY
 	BEQ DO_GETCH		;; blocks until a byte is ready, same as the real convention
 	LDA CONSOLE_DATA
+	CMP #$1B		;; ESC?
+	BNE GC_DONE
+	JSR GETCH_TRY		;; peek for '[' - bounded, won't hang on a lone Escape
+	BCS GC_ESC		;; timed out: nothing followed, it was just Escape
+	CMP #'['
+	BNE GC_DONE		;; not a CSI sequence - return this byte as-is
+	JSR GETCH_TRY		;; peek for the final letter/digit
+	BCS GC_BRACKET		;; timed out after '[' - return '[' itself
+	CMP #'A'
+	BEQ GC_UP
+	CMP #'B'
+	BEQ GC_DOWN
+	CMP #'C'
+	BEQ GC_RIGHT
+	CMP #'D'
+	BEQ GC_LEFT
+	CMP #'5'
+	BEQ GC_PGUP
+	CMP #'6'
+	BEQ GC_PGDN
+	JMP GC_DONE		;; unrecognized CSI final byte - return it as-is
+GC_UP	LDA #KEY_UP
+	JMP GC_DONE
+GC_DOWN	LDA #KEY_DOWN
+	JMP GC_DONE
+GC_RIGHT LDA #KEY_RIGHT
+	JMP GC_DONE
+GC_LEFT	LDA #KEY_LEFT
+	JMP GC_DONE
+GC_PGUP	JSR GETCH_TRY		;; consume the trailing '~' if it shows up in time
+	LDA #KEY_PAGE_UP
+	JMP GC_DONE
+GC_PGDN	JSR GETCH_TRY		;; consume the trailing '~' if it shows up in time
+	LDA #KEY_PAGE_DOWN
+	JMP GC_DONE
+GC_ESC	LDA #$1B
+	JMP GC_DONE
+GC_BRACKET LDA #'['
+GC_DONE	RTS
+
+;; ---- Tries to read one byte from the console UART without blocking
+;;      forever - see DO_GETCH's own comment for why. Returns: carry
+;;      clear + byte in A if one arrived within ESC_TIMEOUT*256 polls;
+;;      carry set (A undefined) on timeout. Clobbers X/Y - fine, nothing
+;;      in DO_GETCH's own ABI promises those survive a GETCH call. ----
+GETCH_TRY LDY #0
+GT_OUTER LDX #0
+GT_INNER LDA CONSOLE_STATUS
+	AND #STATUS_RX_READY
+	BNE GT_GOT
+	INX
+	BNE GT_INNER
+	INY
+	CPY #ESC_TIMEOUT
+	BNE GT_OUTER
+	SEC
+	RTS
+GT_GOT	LDA CONSOLE_DATA
+	CLC
 	RTS
 
 ;; ---- A = drive (0-7). FloppyUartDevice's own write8() handler does the
@@ -133,3 +271,65 @@ DO_FORMAT_TRACK STA FD_TRACK
 DO_RESTORE LDA #$00
 	STA FD_STATUS
 	RTS
+
+;; ---- one-time setup: clears the real terminal screen and homes the
+;;      cursor (VT100 "ESC [ 2 J" then "ESC [ H"), standing in for what
+;;      the real VideoController hardware's reset would do. ----
+DO_VIDEO_INIT LDA #$1B		;; ESC
+	JSR DO_PUTCH
+	LDA #'['
+	JSR DO_PUTCH
+	LDA #'2'
+	JSR DO_PUTCH
+	LDA #'J'
+	JSR DO_PUTCH
+	LDA #$1B		;; ESC
+	JSR DO_PUTCH
+	LDA #'['
+	JSR DO_PUTCH
+	LDA #'H'
+	JMP DO_PUTCH		;; tail call
+
+;; ---- A = row (0-based), X = col (0-based) - moves the real terminal's
+;;      cursor via a standard VT100 CSI sequence: "ESC [ row+1 ; col+1 H"
+;;      (VT100 rows/cols are 1-based). Stages X into GX_COL since the row
+;;      is printed first and PR_DEC2 below clobbers X as its own scratch. ----
+DO_GOTOXY STX GX_COL
+	CLC
+	ADC #1
+	PHA
+	LDA #$1B		;; ESC
+	JSR DO_PUTCH
+	LDA #'['
+	JSR DO_PUTCH
+	PLA
+	JSR PR_DEC2
+	LDA #';'
+	JSR DO_PUTCH
+	LDA GX_COL
+	CLC
+	ADC #1
+	JSR PR_DEC2
+	LDA #'H'
+	JMP DO_PUTCH		;; tail call
+
+;; ---- prints A as decimal, no leading zeros - assumes A is 0..99 (true
+;;      for every row+1/col+1 DO_GOTOXY above ever passes it). Clobbers X. ----
+PR_DEC2	LDX #0
+PRD_TENS CMP #10
+	BCC PRD_UNITS
+	SEC
+	SBC #10
+	INX
+	JMP PRD_TENS
+PRD_UNITS CPX #0
+	BEQ PRD_SKIP_TENS
+	PHA
+	TXA
+	CLC
+	ADC #'0'
+	JSR DO_PUTCH
+	PLA
+PRD_SKIP_TENS CLC
+	ADC #'0'
+	JMP DO_PUTCH		;; tail call

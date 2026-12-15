@@ -4,7 +4,8 @@
  * header) running on this port's bios.asm (real console I/O via
  * ConsoleUart; real disk I/O via a register-mapped FloppyUartDevice
  * wired to UART1, talking to disk_server.py on the Raspberry Pi;
- * VIDEO_INIT/GOTOXY stay stubbed, no video hardware exists on this port)
+ * VIDEO_INIT/GOTOXY are real too, via VT100 escapes out the same UART -
+ * see bios.asm's own header, no video hardware exists on this port)
  * and the real bdos.c (cl65-compiled, see the firmware Makefile - real
  * CP/M directory scan/file read, so B actually finds and loads CCP.COM
  * now). Nothing here is host-testable - that's the whole reason
