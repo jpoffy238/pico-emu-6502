@@ -55,7 +55,7 @@ fi
 
 image="$work/$(basename "$PI_IMAGE")"
 echo "Pulling live image from $PI_HOST:$PI_IMAGE"
-scp -q "${ssh_opts[@]}" "$PI_HOST:$PI_IMAGE" "$image"
+scp -s -q "${ssh_opts[@]}" "$PI_HOST:$PI_IMAGE" "$image"
 
 for c in "${changed[@]}"; do
 	IFS== read -r name file sum <<<"$c"
@@ -64,8 +64,8 @@ done
 
 ( cd "$work" && sha256sum "$(basename "$image")" > "$(basename "$image").sha256" )
 echo "Uploading to $PI_HOST:$PI_INCOMING (image first, checksum last)"
-scp -q "${ssh_opts[@]}" "$image" "$PI_HOST:$PI_INCOMING/"
-scp -q "${ssh_opts[@]}" "$image.sha256" "$PI_HOST:$PI_INCOMING/"
+scp -s -q "${ssh_opts[@]}" "$image" "$PI_HOST:$PI_INCOMING/"
+scp -s -q "${ssh_opts[@]}" "$image.sha256" "$PI_HOST:$PI_INCOMING/"
 
 for c in "${changed[@]}"; do
 	IFS== read -r name file sum <<<"$c"
