@@ -70,6 +70,12 @@ PC_NL_STATE = $04
 ;; $11, used by the separately cl65-compiled bdos.c/bios_glue.s).
 GX_COL = $03
 
+;; DO_GETCH's own scratch: saves the caller's X/Y across the escape-sequence
+;; path, which uses both as GETCH_TRY's timeout counters. $09/$0A - clear of
+;; monitor.asm's $00-$08 and of bdos.cfg's cc65 ZEROPAGE (starts at $11).
+GC_SAVE_X = $09
+GC_SAVE_Y = $0A
+
 	* = $F000
 	JMP DO_PUTCH
 	* = $F003
@@ -157,13 +163,24 @@ DP_SWALLOW LDA #0
 ;;      a lone Escape press, or an unrecognized sequence) just falls back
 ;;      to returning its own last byte - this is a minimal translator for
 ;;      what edit.c actually uses, not a full VT100 input parser. ----
+;;      Preserves X and Y (only A is clobbered): monitor.asm's READLINE keeps its
+;;      buffer index in Y across BIOS_GETCH, and the escape path below runs
+;;      GETCH_TRY, which uses X/Y as timeout counters - so those are saved/restored
+;;      around it.
 DO_GETCH LDA CONSOLE_STATUS
 	AND #STATUS_RX_READY
 	BEQ DO_GETCH		;; blocks until a byte is ready, same as the real convention
 	LDA CONSOLE_DATA
 	CMP #$1B		;; ESC?
-	BNE GC_DONE
-	JSR GETCH_TRY		;; peek for '[' - bounded, won't hang on a lone Escape
+	BNE GC_RET
+	STX GC_SAVE_X
+	STY GC_SAVE_Y
+	JSR GC_SEQ		;; translate the escape sequence; result in A
+	LDX GC_SAVE_X
+	LDY GC_SAVE_Y
+GC_RET	RTS
+
+GC_SEQ	JSR GETCH_TRY		;; peek for '[' - bounded, won't hang on a lone Escape
 	BCS GC_ESC		;; timed out: nothing followed, it was just Escape
 	CMP #'['
 	BNE GC_DONE		;; not a CSI sequence - return this byte as-is
@@ -204,8 +221,8 @@ GC_DONE	RTS
 ;; ---- Tries to read one byte from the console UART without blocking
 ;;      forever - see DO_GETCH's own comment for why. Returns: carry
 ;;      clear + byte in A if one arrived within ESC_TIMEOUT*256 polls;
-;;      carry set (A undefined) on timeout. Clobbers X/Y - fine, nothing
-;;      in DO_GETCH's own ABI promises those survive a GETCH call. ----
+;;      carry set (A undefined) on timeout. Clobbers X/Y - DO_GETCH saves and
+;;      restores them around its escape path. ----
 GETCH_TRY LDY #0
 GT_OUTER LDX #0
 GT_INNER LDA CONSOLE_STATUS
