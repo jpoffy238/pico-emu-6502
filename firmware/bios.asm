@@ -117,32 +117,37 @@ GX_COL = $03
 ;; when parsing a file back in, just done here one byte at a time on the
 ;; way out instead. Any ordinary (non-CR/LF) byte resets the state, since
 ;; only an *immediately adjacent* partner byte counts as a pair.
+;; Preserves X and Y (only A is clobbered): monitor.asm's D command keeps its
+;; line counter in X and READLINE keeps its buffer index in Y across BIOS_PUTCH
+;; calls, so using X as scratch here - as an earlier version did - made D run
+;; far past its 16 lines.
 DO_PUTCH CMP #$0D		;; CR?
 	BEQ DP_CR
 	CMP #$0A		;; LF?
 	BEQ DP_LF
-	LDX #0
-	STX PC_NL_STATE
-	JMP DP_SEND
+	PHA			;; ordinary byte: reset pairing state, then send it
+	LDA #0
+	STA PC_NL_STATE
+	PLA
+	STA CONSOLE_DATA
+	RTS
 DP_CR	LDA PC_NL_STATE
 	CMP #2			;; second half of an LFCR pair already completed?
 	BEQ DP_SWALLOW
-	LDX #1			;; completed via CR - swallow a following LF
+	LDA #1			;; completed via CR - swallow a following LF
 	JMP DP_EMIT_PAIR
 DP_LF	LDA PC_NL_STATE
 	CMP #1			;; second half of a CRLF pair already completed?
 	BEQ DP_SWALLOW
-	LDX #2			;; completed via LF - swallow a following CR
-DP_EMIT_PAIR LDA #$0D
+	LDA #2			;; completed via LF - swallow a following CR
+DP_EMIT_PAIR STA PC_NL_STATE
+	LDA #$0D
 	STA CONSOLE_DATA
 	LDA #$0A
 	STA CONSOLE_DATA
-	STX PC_NL_STATE
 	RTS
-DP_SWALLOW LDX #0
-	STX PC_NL_STATE
-	RTS
-DP_SEND	STA CONSOLE_DATA
+DP_SWALLOW LDA #0
+	STA PC_NL_STATE
 	RTS
 
 ;; ---- A real VT100 terminal sends arrow/page keys as multi-byte escape
