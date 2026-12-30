@@ -119,6 +119,8 @@ static void test_edges(void) {
 	CHECK(bdos_seek(299) && call(bdos_read_record, got), "last record");
 	CHECK(!call(bdos_read_record, got), "end of file after it");
 	CHECK(bdos_seek(300) && !bdos_seek(301) && !bdos_seek(5000), "only one past the end");
+	CHECK(!bdos_seek(32768u) && !bdos_seek(65535u), "record numbers that must not wrap");
+	CHECK(!call(bdos_update_record, rec), "so nothing is written");
 
 	/* a file that exactly fills an extent: its end has no extent of its own */
 	create(1);

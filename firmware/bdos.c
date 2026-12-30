@@ -883,6 +883,10 @@ unsigned char bdos_seek(unsigned int record) {
 	unsigned char extent = record / 128;
 	unsigned char pos = record % 128;
 
+	if (record >= 32768u) {	/* would wrap the one-byte extent number */
+		open_positioned = 0;
+		return 0;
+	}
 	if (!open_positioned && !find_extent(0)) {
 		return 0;
 	}
