@@ -3,4 +3,4 @@
 	url = git@github.com:jpoffy238/pico-emu-common.git
 [submodule "board"]
 	path = board
-	url = /home/jpoffen/git/pico-emu-board
+	url = git@github.com:jpoffy238/pico-emu-board.git
