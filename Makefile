@@ -43,8 +43,12 @@ CL65 := CC65_HOME=$(CC65_HOME) $(CC65_HOME)/bin/cl65
 BOARD_DIR := board
 FW_BUILD_DIR := build/firmware
 
+# Added to the Pico's die temperature on the status LCD. The internal sensor is
+# uncalibrated; this board read about 10C low at 18.5C ambient (an estimate).
+TEMP_OFFSET_C := 10
+
 CROSS_CFLAGS := -mcpu=cortex-m0plus -mthumb -std=c11 -Wall -Wextra -Wpedantic \
-	-ffreestanding -ffunction-sections -fdata-sections -DNDEBUG \
+	-ffreestanding -ffunction-sections -fdata-sections -DNDEBUG -DSTATUS_TEMP_OFFSET_C=$(TEMP_OFFSET_C) \
 	-DPICO_RP2040=1 -DPICO_CONFIG_HEADER=pico/our_config.h \
 	-Iinclude -I$(FW_BUILD_DIR) -I$(BOARD_DIR)/include -I$(BOARD_DIR)/vendor/include -I$(COMMON_DIR)/include
 
@@ -119,7 +123,7 @@ vpath %.c firmware $(BOARD_DIR)/src $(BOARD_DIR)/vendor/hardware_xosc \
 	$(BOARD_DIR)/vendor/hardware_pll $(BOARD_DIR)/vendor/hardware_gpio $(BOARD_DIR)/vendor/hardware_clocks \
 	$(BOARD_DIR)/vendor/hardware_uart $(BOARD_DIR)/vendor/hardware_i2c $(COMMON_DIR)/src src
 
-$(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_program.h $(FW_BUILD_DIR)/monitor_program.h
+$(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_program.h $(FW_BUILD_DIR)/monitor_program.h Makefile
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
 $(FW_BUILD_DIR)/%.c.o: %.c

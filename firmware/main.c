@@ -53,10 +53,15 @@ static void log_str(UartConsole *console, const char *s) {
 	}
 }
 
-/* ---- 20x2 status LCD: CPU type, die temperature, local time (HH:MM), selected
+/* ---- 16x2 status LCD: CPU type, die temperature, local time (HH:MM), selected
  * drive and blocks read/written. See pico_emu/status_display.h for the layout
  * and why updates are spread out one character at a time. ---- */
 #define STATUS_CPU_TYPE "6502"
+/* Degrees C added to the die sensor's reading - a per-board calibration, set
+ * by TEMP_OFFSET_C in the Makefile. */
+#ifndef STATUS_TEMP_OFFSET_C
+#define STATUS_TEMP_OFFSET_C 0
+#endif
 #define STATUS_POLL_MASK 0x3FF /* look at the status UI every 1024 CPU steps */
 #define STATUS_REFRESH_US 1000000ull
 #define TIME_REQUEST_TIMEOUT_US 50000u /* disk_server answers in a few ms when it is up */
@@ -103,7 +108,7 @@ static void status_poll(StatusUi *ui, FloppyUartDevice *floppy, UartConsole *con
 		uint16_t raw;
 		if (ui->temp_ok && temp_sensor_read_raw(&raw)) {
 			info.temp_valid = true;
-			info.temp_c = status_temp_c_from_adc(raw);
+			info.temp_c = (int16_t) (status_temp_c_from_adc(raw) + STATUS_TEMP_OFFSET_C);
 		}
 		info.time_valid = wallclock_get(&ui->clock, now, &info.hour, &info.minute);
 		info.drive = floppy->selected_drive;
