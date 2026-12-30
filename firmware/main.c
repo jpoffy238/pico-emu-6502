@@ -13,7 +13,10 @@
  * that ARE, with this file being the one place that wires real hardware
  * to them. */
 #include "board.h"
+#include "board_time.h"
 #include "hardware/gpio.h"
+#include "lcd_i2c.h"
+#include "temp_sensor.h"
 #include "uart_console.h"
 
 #include "cpu6502.h"
@@ -21,6 +24,8 @@
 #include "pico_emu/console_uart.h"
 #include "pico_emu/floppy_uart_device.h"
 #include "pico_emu/ram_device.h"
+#include "pico_emu/status_display.h"
+#include "pico_emu/wallclock.h"
 
 #include "bios_program.h"
 #include "bdos_program.h"
@@ -46,6 +51,68 @@ static void log_str(UartConsole *console, const char *s) {
 		uart_console_tx_byte(console, (uint8_t) *s);
 		s++;
 	}
+}
+
+/* ---- 20x2 status LCD: CPU type, die temperature, local time (HH:MM), selected
+ * drive and blocks read/written. See pico_emu/status_display.h for the layout
+ * and why updates are spread out one character at a time. ---- */
+#define STATUS_CPU_TYPE "6502"
+#define STATUS_POLL_MASK 0x3FF /* look at the status UI every 1024 CPU steps */
+#define STATUS_REFRESH_US 1000000ull
+#define TIME_REQUEST_TIMEOUT_US 50000u /* disk_server answers in a few ms when it is up */
+#define TIME_RESYNC_US (3600ull * 1000000ull)
+#define TIME_RETRY_FIRST_US (60ull * 1000000ull) /* never synced yet: try again soon */
+#define TIME_RETRY_LATER_US (600ull * 1000000ull) /* already have a (drifting) time: no hurry */
+
+typedef struct {
+	LcdI2c lcd;
+	StatusDisplay display;
+	WallClock clock;
+	bool temp_ok;
+	bool tick_ok; /* TIMER is counting; without it nothing below is ever "due" */
+	uint64_t next_refresh_us;
+	uint64_t next_time_sync_us;
+} StatusUi;
+
+/* Called between CPU instructions only - never inside a disk transfer, which
+ * runs entirely within one write8() call. An LCD character costs ~8ms and a
+ * time request up to 50ms, long enough to overrun the console UART's 32-byte
+ * RX FIFO if input is arriving, so nothing here runs while a byte is waiting. */
+static void status_poll(StatusUi *ui, FloppyUartDevice *floppy, UartConsole *console) {
+	if (!ui->lcd.ok || uart_console_rx_ready(console)) {
+		return;
+	}
+
+	uint64_t now = ui->tick_ok ? board_time_us() : 0;
+	if (ui->tick_ok && now >= ui->next_refresh_us) {
+		ui->next_refresh_us = now + STATUS_REFRESH_US;
+
+		if (now >= ui->next_time_sync_us) {
+			uint8_t h, m, s;
+			if (floppy_uart_device_get_time(floppy, board_time_us, TIME_REQUEST_TIMEOUT_US, &h, &m, &s)) {
+				now = board_time_us();
+				wallclock_set(&ui->clock, h, m, s, now);
+				ui->next_time_sync_us = now + TIME_RESYNC_US;
+			} else {
+				now = board_time_us();
+				ui->next_time_sync_us = now + (ui->clock.valid ? TIME_RETRY_LATER_US : TIME_RETRY_FIRST_US);
+			}
+		}
+
+		StatusInfo info = {.cpu_type = STATUS_CPU_TYPE};
+		uint16_t raw;
+		if (ui->temp_ok && temp_sensor_read_raw(&raw)) {
+			info.temp_valid = true;
+			info.temp_c = status_temp_c_from_adc(raw);
+		}
+		info.time_valid = wallclock_get(&ui->clock, now, &info.hour, &info.minute);
+		info.drive = floppy->selected_drive;
+		info.blocks_read = floppy->blocks_read;
+		info.blocks_written = floppy->blocks_written;
+		status_display_set(&ui->display, &info);
+	}
+
+	status_display_step(&ui->display, (LcdBackend) {.write_char = lcd_i2c_write_char, .ctx = &ui->lcd});
 }
 
 int main(void) {
@@ -112,6 +179,22 @@ int main(void) {
 	cpu6502_load(&bus, BDOS_PROGRAM_LOAD_ADDR, bdos_program, BDOS_PROGRAM_LEN);
 	cpu6502_load(&bus, MONITOR_PROGRAM_LOAD_ADDR, monitor_program, MONITOR_PROGRAM_LEN);
 
+	/* Status LCD (GP2/GP3, I2C1). Brought up after everything the CPU needs, so
+	 * a missing or broken LCD can only ever cost its own init time. */
+	static StatusUi ui;
+	lcd_i2c_init(&ui.lcd, i2c1, LCD_I2C_ADDR, LCD_I2C_SDA_GPIO, LCD_I2C_SCL_GPIO);
+	ui.temp_ok = temp_sensor_init();
+	ui.tick_ok = board_time_init();
+	wallclock_init(&ui.clock);
+	status_display_init(&ui.display);
+	log_str(&uart_console, ui.lcd.ok ? "pico-emu-6502: status LCD up\r\n" : "pico-emu-6502: no status LCD (no I2C ACK)\r\n");
+	if (!ui.temp_ok) {
+		log_str(&uart_console, "pico-emu-6502: temperature sensor not ready\r\n");
+	}
+	if (!ui.tick_ok) {
+		log_str(&uart_console, "pico-emu-6502: TIMER not counting - status LCD will not refresh\r\n");
+	}
+
 	Cpu6502 cpu;
 	cpu6502_reset(&cpu, &bus);
 	log_str(&uart_console, "pico-emu-6502: 6502 core running monitor.asm - type away\r\n");
@@ -123,7 +206,11 @@ int main(void) {
 	 * this one. No HALT-equivalent concept to handle either - the
 	 * 6502 has no such instruction; monitor.asm's LOOP is just an
 	 * ordinary infinite loop in software. */
+	unsigned polls = 0;
 	for (;;) {
 		cpu6502_step(&cpu);
+		if ((++polls & STATUS_POLL_MASK) == 0) {
+			status_poll(&ui, &floppy, &uart_console);
+		}
 	}
 }

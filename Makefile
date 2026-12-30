@@ -52,11 +52,12 @@ FW_SRC := firmware/main.c \
 	$(BOARD_DIR)/src/clock_init.c $(BOARD_DIR)/src/delay.c \
 	$(BOARD_DIR)/src/uart_console.c $(BOARD_DIR)/src/timer_stub.c \
 	$(BOARD_DIR)/src/assert_stub.c $(BOARD_DIR)/src/memset.c \
+	$(BOARD_DIR)/src/lcd_i2c.c $(BOARD_DIR)/src/temp_sensor.c $(BOARD_DIR)/src/board_time.c \
 	$(BOARD_DIR)/vendor/hardware_xosc/xosc.c $(BOARD_DIR)/vendor/hardware_pll/pll.c \
 	$(BOARD_DIR)/vendor/hardware_gpio/gpio.c $(BOARD_DIR)/vendor/hardware_clocks/clocks.c \
-	$(BOARD_DIR)/vendor/hardware_uart/uart.c \
+	$(BOARD_DIR)/vendor/hardware_uart/uart.c $(BOARD_DIR)/vendor/hardware_i2c/i2c.c \
 	$(COMMON_DIR)/src/bus.c $(COMMON_DIR)/src/ram_device.c $(COMMON_DIR)/src/console_uart.c \
-	$(COMMON_DIR)/src/floppy_uart_device.c \
+	$(COMMON_DIR)/src/floppy_uart_device.c $(COMMON_DIR)/src/wallclock.c $(COMMON_DIR)/src/status_display.c \
 	$(SRC)
 FW_OBJ := $(patsubst %,$(FW_BUILD_DIR)/%.o,$(notdir $(FW_SRC)))
 
@@ -116,7 +117,7 @@ $(FW_BUILD_DIR)/crt0.o: $(BOARD_DIR)/crt0.S
 # host test build above keeps things flat, just cross-compiled.
 vpath %.c firmware $(BOARD_DIR)/src $(BOARD_DIR)/vendor/hardware_xosc \
 	$(BOARD_DIR)/vendor/hardware_pll $(BOARD_DIR)/vendor/hardware_gpio $(BOARD_DIR)/vendor/hardware_clocks \
-	$(BOARD_DIR)/vendor/hardware_uart $(COMMON_DIR)/src src
+	$(BOARD_DIR)/vendor/hardware_uart $(BOARD_DIR)/vendor/hardware_i2c $(COMMON_DIR)/src src
 
 $(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_program.h $(FW_BUILD_DIR)/monitor_program.h
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
