@@ -47,8 +47,17 @@ FW_BUILD_DIR := build/firmware
 # uncalibrated; this board read about 10C low at 18.5C ambient (an estimate).
 TEMP_OFFSET_C := 10
 
+# Shown on the LCD and console at boot. At most 6 characters fit the LCD line.
+FW_VERSION := 1.0
+
+# -O2 matters a great deal here: the CPU core is an interpreter, so every
+# emulated instruction pays for unoptimized code. The -fno-tree-... flag stops
+# GCC turning the loops inside our own memset()/memcpy() (there is no libc)
+# into calls to memset()/memcpy().
+#CROSS_OPT := -O2 -fno-tree-loop-distribute-patterns
+CROSS_OPT := -O2 -fno-tree-loop-distribute-patterns
 CROSS_CFLAGS := -mcpu=cortex-m0plus -mthumb -std=c11 -Wall -Wextra -Wpedantic \
-	-ffreestanding -ffunction-sections -fdata-sections -DNDEBUG -DSTATUS_TEMP_OFFSET_C=$(TEMP_OFFSET_C) \
+	$(CROSS_OPT) -ffreestanding -ffunction-sections -fdata-sections -DNDEBUG -DSTATUS_TEMP_OFFSET_C=$(TEMP_OFFSET_C) -DFW_VERSION=\"$(FW_VERSION)\" \
 	-DPICO_RP2040=1 -DPICO_CONFIG_HEADER=pico/our_config.h \
 	-Iinclude -I$(FW_BUILD_DIR) -I$(BOARD_DIR)/include -I$(BOARD_DIR)/vendor/include -I$(COMMON_DIR)/include
 
@@ -126,7 +135,7 @@ vpath %.c firmware $(BOARD_DIR)/src $(BOARD_DIR)/vendor/hardware_xosc \
 $(FW_BUILD_DIR)/main.c.o: main.c $(FW_BUILD_DIR)/bios_program.h $(FW_BUILD_DIR)/bdos_program.h $(FW_BUILD_DIR)/monitor_program.h Makefile
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 
-$(FW_BUILD_DIR)/%.c.o: %.c
+$(FW_BUILD_DIR)/%.c.o: %.c Makefile
 	@mkdir -p $(FW_BUILD_DIR)
 	$(CROSS_CC) $(CROSS_CFLAGS) -c -o $@ $<
 

@@ -33,6 +33,8 @@
 
 #define RAM_SIZE 0x10000
 static uint8_t ram_backing[RAM_SIZE];
+/* 64KB of the RP2040's spare RAM, a quarter of a disk - see FloppyCache. */
+static FloppyCache disk_cache;
 
 /* Matches bios.asm's own CONSOLE_STATUS/CONSOLE_DATA and FD_STATUS/
  * FD_TRACK/FD_SECTOR/FD_DATA/FD_DRIVE EQU values - keep in sync if
@@ -57,6 +59,10 @@ static void log_str(UartConsole *console, const char *s) {
  * drive and blocks read/written. See pico_emu/status_display.h for the layout
  * and why updates are spread out one character at a time. ---- */
 #define STATUS_CPU_TYPE "6502"
+#ifndef FW_VERSION
+#define FW_VERSION "dev"
+#endif
+#define BOOT_SCREEN_US (3ull * 1000000ull) /* how long the version stays up */
 /* Degrees C added to the die sensor's reading - a per-board calibration, set
  * by TEMP_OFFSET_C in the Makefile. */
 #ifndef STATUS_TEMP_OFFSET_C
@@ -64,6 +70,7 @@ static void log_str(UartConsole *console, const char *s) {
 #endif
 #define STATUS_POLL_MASK 0x3FF /* look at the status UI every 1024 CPU steps */
 #define STATUS_REFRESH_US 1000000ull
+#define BLOCK_RATE_US (60ull * 1000000ull) /* R/W on the LCD: blocks in the last full minute */
 #define TIME_REQUEST_TIMEOUT_US 50000u /* disk_server answers in a few ms when it is up */
 #define TIME_RESYNC_US (3600ull * 1000000ull)
 #define TIME_RETRY_FIRST_US (60ull * 1000000ull) /* never synced yet: try again soon */
@@ -77,6 +84,11 @@ typedef struct {
 	bool tick_ok; /* TIMER is counting; without it nothing below is ever "due" */
 	uint64_t next_refresh_us;
 	uint64_t next_time_sync_us;
+	/* The device's running totals at the start of this minute, and the
+	 * counts for the previous one, which is what the LCD shows. */
+	uint64_t next_rate_us;
+	uint32_t read_mark, written_mark;
+	uint32_t read_per_min, written_per_min;
 } StatusUi;
 
 /* Called between CPU instructions only - never inside a disk transfer, which
@@ -104,6 +116,14 @@ static void status_poll(StatusUi *ui, FloppyUartDevice *floppy, UartConsole *con
 			}
 		}
 
+		if (now >= ui->next_rate_us) {
+			ui->next_rate_us = now + BLOCK_RATE_US;
+			ui->read_per_min = floppy->blocks_read - ui->read_mark;
+			ui->written_per_min = floppy->blocks_written - ui->written_mark;
+			ui->read_mark = floppy->blocks_read;
+			ui->written_mark = floppy->blocks_written;
+		}
+
 		StatusInfo info = {.cpu_type = STATUS_CPU_TYPE};
 		uint16_t raw;
 		if (ui->temp_ok && temp_sensor_read_raw(&raw)) {
@@ -112,8 +132,8 @@ static void status_poll(StatusUi *ui, FloppyUartDevice *floppy, UartConsole *con
 		}
 		info.time_valid = wallclock_get(&ui->clock, now, &info.hour, &info.minute);
 		info.drive = floppy->selected_drive;
-		info.blocks_read = floppy->blocks_read;
-		info.blocks_written = floppy->blocks_written;
+		info.blocks_read = ui->read_per_min;
+		info.blocks_written = ui->written_per_min;
 		status_display_set(&ui->display, &info);
 	}
 
@@ -163,6 +183,7 @@ int main(void) {
 	    .rx_byte = uart_console_rx_byte,
 	    .ctx = &disk_uart,
 	});
+	floppy_uart_device_set_cache(&floppy, &disk_cache);
 
 	RamDevice ram;
 	ram_device_init(&ram, ram_backing, RAM_SIZE);
@@ -192,12 +213,36 @@ int main(void) {
 	ui.tick_ok = board_time_init();
 	wallclock_init(&ui.clock);
 	status_display_init(&ui.display);
+	log_str(&uart_console, "pico-emu-6502: firmware v" FW_VERSION "\r\n");
+	/* Boot screen. Drawn all at once, before the CPU starts, so nothing is
+	 * waiting on us yet; it then stays up while the CPU runs, until the first
+	 * status refresh replaces it. Without a ticking TIMER there is no refresh,
+	 * and it simply stays. */
+	if (ui.lcd.ok) {
+		status_display_set_text(&ui.display, "pico-emu " STATUS_CPU_TYPE, "Firmware v" FW_VERSION);
+		while (status_display_step(&ui.display, (LcdBackend) {.write_char = lcd_i2c_write_char, .ctx = &ui.lcd})) {
+		}
+	}
+	if (ui.tick_ok) {
+		ui.next_refresh_us = board_time_us() + BOOT_SCREEN_US;
+		ui.next_rate_us = board_time_us() + BLOCK_RATE_US;
+	}
 	log_str(&uart_console, ui.lcd.ok ? "pico-emu-6502: status LCD up\r\n" : "pico-emu-6502: no status LCD (no I2C ACK)\r\n");
 	if (!ui.temp_ok) {
 		log_str(&uart_console, "pico-emu-6502: temperature sensor not ready\r\n");
 	}
 	if (!ui.tick_ok) {
 		log_str(&uart_console, "pico-emu-6502: TIMER not counting - status LCD will not refresh\r\n");
+	}
+
+	/* Link check. The monitor's first act is a drive select, which waits
+	 * forever for the server, so say up front whether anything is answering.
+	 * TIME is the one request that gives up after a timeout. */
+	if (ui.tick_ok) {
+		uint8_t h, m, sec;
+		log_str(&uart_console, floppy_uart_device_get_time(&floppy, board_time_us, 1000000u, &h, &m, &sec)
+		    ? "pico-emu-6502: disk server answered\r\n"
+		    : "pico-emu-6502: NO ANSWER from disk server - check it is running, and GP4/GP5 wiring\r\n");
 	}
 
 	Cpu6502 cpu;
