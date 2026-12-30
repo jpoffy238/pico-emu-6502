@@ -66,10 +66,12 @@
  * sentinel - consistent with that convention. */
 #define TOTAL_BLOCKS 243
 
+#ifndef TRANSFER	/* a host test supplies its own */
 #ifdef __SDCC
 #define TRANSFER (*(unsigned char **) 0x0040)
 #else
 #define TRANSFER (*(unsigned char **) 0x0001)
+#endif
 #endif
 
 static unsigned char sector_buf[128];
@@ -90,6 +92,14 @@ static unsigned char open_block_index;
 static unsigned char open_sector_in_block;
 static unsigned char open_extent;
 static unsigned char open_extent_full;
+/* For random access: where this extent's directory entry is, how many
+ * records it holds, and whether there is a usable position at all (not after
+ * a failed bdos_find_file() or bdos_seek()). The position within the extent
+ * is open_extent_records - open_records_left. */
+static unsigned char open_dir_sector;
+static unsigned char open_dir_offset;
+static unsigned char open_extent_records;
+static unsigned char open_positioned;
 
 /* the "currently being written" file (bdos_create_file/bdos_write_record) -
  * kept entirely separate from the read-side state above, even though CCP
@@ -350,6 +360,10 @@ static unsigned char find_extent(unsigned char extent) {
 				open_block_index = 0;
 				open_sector_in_block = 0;
 				open_extent = extent;
+				open_extent_records = entry[15];
+				open_dir_sector = sector_index;
+				open_dir_offset = entry_index;
+				open_positioned = 1;
 				return 1;
 			}
 		}
@@ -367,6 +381,7 @@ static unsigned char find_extent(unsigned char extent) {
 unsigned char bdos_find_file(void) {
 	const char *filename = (const char *) TRANSFER;
 
+	open_positioned = 0;
 	if (!encode_name(filename, fcb_name)) {
 		return 0;
 	}
@@ -421,6 +436,9 @@ unsigned char bdos_read_record(void) {
 	unsigned char *dest = TRANSFER;
 	unsigned char i;
 
+	if (!open_positioned) {
+		return 0;
+	}
 	if (open_records_left == 0) {
 		if (!open_extent_full || !find_extent(open_extent + 1)) {
 			return 0;
@@ -840,6 +858,143 @@ unsigned char bdos_write_record(void) {
 
 	write_entry[15]++;
 	write_directory_entry(write_dir_sector, write_dir_offset);
+	return 1;
+}
+
+/* ---- Random access to the file opened by bdos_find_file(). Records are
+ * numbered from 0; a file has no gaps, so a position is either an existing
+ * record or the one just past the last. There is no close: every write goes
+ * to disk at once. ---- */
+
+/* Moves to the given position in the current extent. */
+static void set_position(unsigned char pos) {
+	open_block_index = pos / SECTORS_PER_BLOCK;
+	open_sector_in_block = pos % SECTORS_PER_BLOCK;
+	open_records_left = open_extent_records - pos;
+	open_positioned = 1;
+}
+
+/* Positions the open file at record, for bdos_read_record() or
+ * bdos_update_record(). Returns 0 if that is past the end of the file (the
+ * record just after the last one is allowed); there is then no position
+ * until the next successful seek. Costs no disk access within the current
+ * 16KB extent. */
+unsigned char bdos_seek(unsigned int record) {
+	unsigned char extent = record / 128;
+	unsigned char pos = record % 128;
+
+	if (!open_positioned && !find_extent(0)) {
+		return 0;
+	}
+	if (extent != open_extent && !find_extent(extent)) {
+		/* The one valid place with no extent of its own: the end of a
+		 * file that exactly fills its last extent. */
+		if (pos != 0 || extent == 0 || !find_extent(extent - 1) || open_extent_records != 128) {
+			open_positioned = 0;
+			return 0;
+		}
+		pos = 128;
+	}
+	if (pos > open_extent_records) {
+		open_positioned = 0;
+		return 0;
+	}
+	set_position(pos);
+	return 1;
+}
+
+/* Finds an unused directory entry for open_dir_sector/offset. */
+static unsigned char find_free_entry(void) {
+	unsigned char sector_index, entry_index;
+
+	for (sector_index = 0; sector_index < DIR_SECTORS; sector_index++) {
+		read_data_sector(sector_index);
+		for (entry_index = 0; entry_index < ENTRIES_PER_SECTOR; entry_index++) {
+			if (sector_buf[entry_index * ENTRY_SIZE] == STATUS_EMPTY) {
+				open_dir_sector = sector_index;
+				open_dir_offset = entry_index;
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+/* Writes the 128-byte record at ADDRLO/ADDRHI at the current position -
+ * replacing an existing record, or extending the file by one at its end -
+ * and moves on to the next. Returns 0 if there is no position, or the disk or
+ * directory is full (the file is then unchanged). Data goes to disk before
+ * the directory entry that refers to it. */
+unsigned char bdos_update_record(void) {
+	unsigned char *src = TRANSFER;	/* before any disk access - see bdos_next_entry() */
+	unsigned char *entry;
+	unsigned char pos, block, i;
+	unsigned char append, new_extent;
+
+	if (!open_positioned) {
+		return 0;
+	}
+	new_extent = 0;
+	pos = open_extent_records - open_records_left;
+	if (pos == 128) {
+		if (find_extent(open_extent + 1)) {
+			pos = 0;
+		} else {
+			new_extent = 1;
+			pos = 0;
+		}
+	}
+	append = new_extent || pos == open_extent_records;
+
+	if (append && pos % SECTORS_PER_BLOCK == 0) {
+		/* Rebuilt from the directory, so it includes what any file being
+		 * written by bdos_write_record() has taken; marking ours then
+		 * keeps that writer from handing it out again. */
+		scan_used_blocks();
+		block = next_free_block();
+		if (block == 0) {
+			return 0;
+		}
+		mark_block_used(block);
+	} else {
+		block = open_blocks[pos / SECTORS_PER_BLOCK];
+	}
+	if (new_extent) {
+		if (!find_free_entry()) {
+			return 0;
+		}
+		open_extent++;
+		open_extent_records = 0;
+		for (i = 0; i < 16; i++) {
+			open_blocks[i] = 0;
+		}
+	}
+
+	for (i = 0; i < 128; i++) {
+		sector_buf[i] = src[i];
+	}
+	write_data_sector((unsigned int) block * SECTORS_PER_BLOCK + pos % SECTORS_PER_BLOCK);
+
+	if (append) {
+		open_blocks[pos / SECTORS_PER_BLOCK] = block;
+		open_extent_records = pos + 1;
+		open_extent_full = (open_extent_records == 128);
+		read_data_sector(open_dir_sector);
+		entry = sector_buf + open_dir_offset * ENTRY_SIZE;
+		entry[0] = 0;
+		for (i = 0; i < 11; i++) {
+			entry[1 + i] = fcb_name[i];
+		}
+		entry[12] = open_extent;
+		entry[13] = 0;
+		entry[14] = 0;
+		entry[15] = open_extent_records;
+		for (i = 0; i < 16; i++) {
+			entry[16 + i] = open_blocks[i];
+		}
+		write_data_sector(open_dir_sector);
+	}
+	set_position(pos + 1);
 	return 1;
 }
 

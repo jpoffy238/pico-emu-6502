@@ -20,6 +20,8 @@
 .import _bdos_rename_file
 .import _bdos_run_file
 .import _bdos_free_blocks
+.import _bdos_seek
+.import _bdos_update_record
 
 .segment "JUMPTABLE"
 	jmp _bdos_rewind_dir	; $A000 BDOS_REWIND_DIR
@@ -33,3 +35,5 @@
 	jmp _bdos_rename_file	; $A018 BDOS_RENAME_FILE
 	jmp _bdos_run_file	; $A01B BDOS_RUN_FILE
 	jmp _bdos_free_blocks	; $A01E BDOS_FREE_BLOCKS
+	jmp _bdos_seek		; $A021 BDOS_SEEK
+	jmp _bdos_update_record	; $A024 BDOS_UPDATE_RECORD

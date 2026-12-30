@@ -13,8 +13,16 @@ TEST_BIN := $(BUILD_DIR)/test_cpu6502
 
 .PHONY: test clean
 
-test: $(TEST_BIN)
+BDOS_TEST_BIN := $(BUILD_DIR)/test_bdos
+
+test: $(TEST_BIN) $(BDOS_TEST_BIN)
 	./$(TEST_BIN)
+	./$(BDOS_TEST_BIN)
+
+# firmware/bdos.c is #included by the test, which supplies the BIOS calls.
+$(BDOS_TEST_BIN): test/test_bdos.c firmware/bdos.c firmware/bios.h
+	@mkdir -p $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Ifirmware -o $@ $<
 
 $(TEST_BIN): $(COMMON_SRC) $(SRC) $(TEST_SRC)
 	@mkdir -p $(BUILD_DIR)
@@ -163,7 +171,7 @@ $(FW_BUILD_DIR)/firmware.uf2: $(FW_BUILD_DIR)/firmware.bin
 SIMPLECPU_DIR ?= $(HOME)/git/simpleCPU
 APP_C_DIR := $(SIMPLECPU_DIR)/modules/cpu/6502/src/main/c
 # app binary basename:CP/M name
-APP_LIST := ccp:CCP.COM edit:EDIT.COM hello:HELLO.COM graphics:GRAPHICS.COM
+APP_LIST := ccp:CCP.COM edit:EDIT.COM hello:HELLO.COM graphics:GRAPHICS.COM rtest:RTEST.COM
 FORCE ?= 0
 
 .PHONY: apps deploy-apps
