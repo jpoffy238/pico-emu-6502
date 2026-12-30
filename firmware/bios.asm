@@ -61,14 +61,14 @@ ADDRHI = $02
 ;; DO_PUTCH's own scratch: tracks whether the last byte sent completed a
 ;; line break from a bare CR (1) or a bare LF (2), so a genuine CRLF/LFCR
 ;; pair arriving one byte later doesn't get double-counted into two line
-;; breaks - see DO_PUTCH's own header comment. ($03 is GX_COL's, below.)
-PC_NL_STATE = $04
+;; breaks - see DO_PUTCH's own header comment. ($0B is GX_COL's, below; $00-$08 are monitor.asm's.)
+PC_NL_STATE = $0C
 
 ;; DO_GOTOXY's own scratch: stages the column parameter (arrives in X)
 ;; while the row is printed first - free zero-page byte, clear of
 ;; ADDRLO/ADDRHI above and of bdos.cfg's cc65 ZEROPAGE segment (starts at
 ;; $11, used by the separately cl65-compiled bdos.c/bios_glue.s).
-GX_COL = $03
+GX_COL = $0B
 
 ;; DO_GETCH's own scratch: saves the caller's X/Y across the escape-sequence
 ;; path, which uses both as GETCH_TRY's timeout counters. $09/$0A - clear of

@@ -64,8 +64,12 @@ FW_VERSION := 1.0
 # into calls to memset()/memcpy().
 #CROSS_OPT := -O2 -fno-tree-loop-distribute-patterns
 CROSS_OPT := -O2 -fno-tree-loop-distribute-patterns
+# Disk link speed. disk_server.py on the Pi must be started with the same
+# number (see disk_server.service); the boot message says if they disagree.
+DISK_BAUD := 460800
+
 CROSS_CFLAGS := -mcpu=cortex-m0plus -mthumb -std=c11 -Wall -Wextra -Wpedantic \
-	$(CROSS_OPT) -ffreestanding -ffunction-sections -fdata-sections -DNDEBUG -DSTATUS_TEMP_OFFSET_C=$(TEMP_OFFSET_C) -DFW_VERSION=\"$(FW_VERSION)\" \
+	$(CROSS_OPT) -ffreestanding -ffunction-sections -fdata-sections -DNDEBUG -DSTATUS_TEMP_OFFSET_C=$(TEMP_OFFSET_C) -DFW_VERSION=\"$(FW_VERSION)\" -DDISK_UART_BAUD_RATE=$(DISK_BAUD) \
 	-DPICO_RP2040=1 -DPICO_CONFIG_HEADER=pico/our_config.h \
 	-Iinclude -I$(FW_BUILD_DIR) -I$(BOARD_DIR)/include -I$(BOARD_DIR)/vendor/include -I$(COMMON_DIR)/include
 
