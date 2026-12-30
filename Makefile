@@ -153,7 +153,16 @@ $(FW_BUILD_DIR)/%.c.o: %.c Makefile
 
 firmware: $(FW_BUILD_DIR)/firmware.uf2
 
-$(FW_BUILD_DIR)/firmware.elf: $(FW_OBJ) $(FW_BUILD_DIR)/crt0.o $(FW_BUILD_DIR)/boot2_checksummed.o
+# The emulator's inner loop runs from RAM (see pico_board.ld).
+RAM_OBJ := $(FW_BUILD_DIR)/cpu6502.c.o $(FW_BUILD_DIR)/bus.c.o
+$(RAM_OBJ): CROSS_CFLAGS += -fno-jump-tables
+
+$(FW_BUILD_DIR)/%.ram.o: $(FW_BUILD_DIR)/%.c.o
+	$(CROSS_OBJCOPY) --prefix-alloc-sections=.time_critical $< $@
+
+FW_LINK_OBJ := $(filter-out $(RAM_OBJ),$(FW_OBJ)) $(RAM_OBJ:.c.o=.ram.o)
+
+$(FW_BUILD_DIR)/firmware.elf: $(FW_LINK_OBJ) $(FW_BUILD_DIR)/crt0.o $(FW_BUILD_DIR)/boot2_checksummed.o
 	$(CROSS_CC) -mcpu=cortex-m0plus -mthumb -nostdlib -Wl,--gc-sections \
 	    -T$(BOARD_DIR)/linker/pico_board.ld -o $@ $^ -lgcc
 

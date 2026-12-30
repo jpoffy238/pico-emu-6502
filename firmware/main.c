@@ -229,6 +229,7 @@ int main(void) {
 	ticks.device = (Device) {.read8 = ticks_read8, .write8 = ticks_write8, .ctx = &ticks};
 	bus_attach(&bus, (AddressRange) {TICKS_BASE, TICKS_END}, &ticks.device);
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
+	bus_set_direct_ram(&bus, &ram.device, ram_backing);
 
 	cpu6502_load(&bus, BIOS_PROGRAM_LOAD_ADDR, bios_program, BIOS_PROGRAM_LEN);
 	cpu6502_load(&bus, BDOS_PROGRAM_LOAD_ADDR, bdos_program, BDOS_PROGRAM_LEN);
