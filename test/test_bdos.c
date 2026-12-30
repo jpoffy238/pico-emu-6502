@@ -180,6 +180,41 @@ static void test_full(void) {
 	CHECK(bdos_seek(127) && call(bdos_read_record, got), "the file is still readable");
 }
 
+/* Saved states let several files be open: interleave appends and reads on
+ * three of them, one step each at a time. */
+static void test_saved_states(void) {
+	unsigned char state[3][64], rec[128], got[128], want[128];
+
+	CHECK(sizeof current <= 40, "state is %d bytes, over BDOS_STATE_SIZE", (int) sizeof current);
+	format();
+	for (int f = 0; f < 3; f++) {
+		create(f);
+		CHECK(call(bdos_find_file, names[f]), "open %s", names[f]);
+		host_transfer = state[f];
+		bdos_save_file();
+	}
+	srand(99);
+	for (int step = 0; step < 2500; step++) {
+		int f = rand() % 3;
+		int n = rand() % (model[f].records + 1);
+		host_transfer = state[f];
+		bdos_load_file();
+		CHECK(bdos_seek((unsigned) n), "seek %d", n);
+		if (n == model[f].records && n < MAX_RECORDS) {
+			fill(rec, f, n, 0);
+			if (call(bdos_update_record, rec)) {
+				model[f].records++;
+			}
+		} else if (n < model[f].records) {
+			fill(want, f, n, 0);
+			CHECK(call(bdos_read_record, got) && !memcmp(got, want, 128), "%s record %d", names[f], n);
+		}
+		host_transfer = state[f];
+		bdos_save_file();
+	}
+	verify();
+}
+
 /* Random seeks, reads, overwrites and appends on several files, while another
  * file is being written sequentially and files are deleted and recreated. */
 static void test_random(unsigned seed) {
@@ -257,6 +292,7 @@ static void test_random(unsigned seed) {
 int main(void) {
 	test_edges();
 	test_full();
+	test_saved_states();
 	for (unsigned seed = 1; seed <= 20; seed++) {
 		test_random(seed);
 	}

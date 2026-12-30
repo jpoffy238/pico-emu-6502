@@ -86,20 +86,39 @@ static unsigned char dir_entry_index;
  * is and whether it was full (128 records), so bdos_read_record() knows
  * whether to go looking for open_extent+1 once open_records_left hits 0, or
  * whether that's genuinely the end of the file. */
-static unsigned char open_blocks[16];
-static unsigned int open_records_left;
-static unsigned char open_block_index;
-static unsigned char open_sector_in_block;
-static unsigned char open_extent;
-static unsigned char open_extent_full;
-/* For random access: where this extent's directory entry is, how many
- * records it holds, and whether there is a usable position at all (not after
- * a failed bdos_find_file() or bdos_seek()). The position within the extent
- * is open_extent_records - open_records_left. */
-static unsigned char open_dir_sector;
-static unsigned char open_dir_offset;
-static unsigned char open_extent_records;
-static unsigned char open_positioned;
+/* All of it is one structure so that bdos_save_file()/bdos_load_file() can
+ * copy it out to a program and back, which is how several files are open at
+ * once (blockio.c). The name comes first: blockio.c relies on that.
+ *
+ * dir_sector/dir_offset locate this extent's directory entry, extent_records
+ * is how many records it holds, and positioned says there is a usable
+ * position at all (not after a failed bdos_find_file() or bdos_seek()). The
+ * position within the extent is extent_records - records_left. */
+static struct {
+	unsigned char name[11];
+	unsigned char blocks[16];
+	unsigned int records_left;
+	unsigned char block_index;
+	unsigned char sector_in_block;
+	unsigned char extent;
+	unsigned char extent_full;
+	unsigned char dir_sector;
+	unsigned char dir_offset;
+	unsigned char extent_records;
+	unsigned char positioned;
+} current;
+
+#define fcb_name             current.name
+#define open_blocks          current.blocks
+#define open_records_left    current.records_left
+#define open_block_index     current.block_index
+#define open_sector_in_block current.sector_in_block
+#define open_extent          current.extent
+#define open_extent_full     current.extent_full
+#define open_dir_sector      current.dir_sector
+#define open_dir_offset      current.dir_offset
+#define open_extent_records  current.extent_records
+#define open_positioned      current.positioned
 
 /* the "currently being written" file (bdos_create_file/bdos_write_record) -
  * kept entirely separate from the read-side state above, even though CCP
@@ -137,20 +156,10 @@ static unsigned char write_fcb_name[11];
  * sync as bdos_write_record() allocates more blocks for the same file. */
 static unsigned char block_bitmap[32];
 
-/* File-scope rather than a local inside bdos_find_file() deliberately:
- * B's new boot sequence calls bdos_find_file() before any program's own
- * crt0 has ever run, meaning cc65's software stack pointer (sp, zero page)
- * is not yet initialized by anything - a local array would be allocated on
- * that stack. Keeping every local here a plain scalar (handled via
- * registers/zero-page temporaries, not the software stack) avoids the
- * question entirely rather than relying on an uninitialized sp happening to
- * be harmless.
- *
- * Read-path only: find_extent(), and so bdos_find_file()/bdos_read_record()/
- * bdos_entry_size(), are the only things that touch this now - see
- * write_fcb_name's own comment above for why create/delete/rename no longer
- * do. */
-static unsigned char fcb_name[11];
+/* File-scope rather than locals deliberately (this goes for current.name
+ * above and new_fcb_name below): B's boot sequence calls bdos_find_file()
+ * before any program's crt0 has run, so cc65's software stack pointer is not
+ * yet initialized by anything, and a local array would be allocated on it. */
 /* bdos_rename_file()'s destination name - a second static for the same
  * uninitialized-sp-at-boot reason as fcb_name, even though rename is
  * never actually called at boot time; keeping both as statics (rather
@@ -1040,4 +1049,28 @@ unsigned int bdos_free_blocks(void) {
 
 int main(void) {
 	return 0; /* unreachable - see the file comment above */
+}
+
+/* Copies the open file's whole state to the BDOS_STATE_SIZE-byte buffer at
+ * ADDRLO/ADDRHI, and bdos_load_file() makes such a copy the open file again.
+ * Neither touches the disk. A saved state goes stale if the file is deleted,
+ * renamed, or changed through any other state. */
+void bdos_save_file(void) {
+	unsigned char *to = TRANSFER;
+	const unsigned char *from = (const unsigned char *) &current;
+	unsigned char i;
+
+	for (i = 0; i < sizeof current; i++) {
+		to[i] = from[i];
+	}
+}
+
+void bdos_load_file(void) {
+	const unsigned char *from = TRANSFER;
+	unsigned char *to = (unsigned char *) &current;
+	unsigned char i;
+
+	for (i = 0; i < sizeof current; i++) {
+		to[i] = from[i];
+	}
 }
