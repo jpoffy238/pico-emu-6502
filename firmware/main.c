@@ -46,6 +46,32 @@ static FloppyCache disk_cache;
 #define FLOPPY_BASE 0x9002
 #define FLOPPY_END 0x9006
 
+/* A millisecond counter for programs, to time things with: reading the first
+ * register latches the count, then all four bytes read low to high. Stays 0 if
+ * the TIMER isn't counting. rtest.c uses it. */
+#define TICKS_BASE 0x9010
+#define TICKS_END 0x9013
+
+typedef struct {
+	Device device;
+	bool running;
+	uint32_t latched_ms;
+} TicksDevice;
+
+static uint8_t ticks_read8(Device *self, uint16_t addr) {
+	TicksDevice *ticks = (TicksDevice *) self->ctx;
+	if (addr == 0) {
+		ticks->latched_ms = ticks->running ? (uint32_t) (board_time_us() / 1000u) : 0;
+	}
+	return (uint8_t) (ticks->latched_ms >> (8 * addr));
+}
+
+static void ticks_write8(Device *self, uint16_t addr, uint8_t value) {
+	(void) self;
+	(void) addr;
+	(void) value;
+}
+
 /* Plain boot-progress logging straight to the real UART console, same
  * pattern as pico-emu-z80/firmware/main.c's own log_str(). */
 static void log_str(UartConsole *console, const char *s) {
@@ -199,6 +225,9 @@ int main(void) {
 	bus_init(&bus);
 	bus_attach(&bus, (AddressRange) {CONSOLE_UART_BASE, CONSOLE_UART_END}, &console_uart.device);
 	bus_attach(&bus, (AddressRange) {FLOPPY_BASE, FLOPPY_END}, &floppy.device);
+	static TicksDevice ticks;
+	ticks.device = (Device) {.read8 = ticks_read8, .write8 = ticks_write8, .ctx = &ticks};
+	bus_attach(&bus, (AddressRange) {TICKS_BASE, TICKS_END}, &ticks.device);
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
 
 	cpu6502_load(&bus, BIOS_PROGRAM_LOAD_ADDR, bios_program, BIOS_PROGRAM_LEN);
@@ -211,6 +240,7 @@ int main(void) {
 	lcd_i2c_init(&ui.lcd, i2c1, LCD_I2C_ADDR, LCD_I2C_SDA_GPIO, LCD_I2C_SCL_GPIO);
 	ui.temp_ok = temp_sensor_init();
 	ui.tick_ok = board_time_init();
+	ticks.running = ui.tick_ok;
 	wallclock_init(&ui.clock);
 	status_display_init(&ui.display);
 	log_str(&uart_console, "pico-emu-6502: firmware v" FW_VERSION "\r\n");

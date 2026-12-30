@@ -715,13 +715,19 @@ static const OpcodeRow OPCODE_TABLE[] = {
 };
 #define OPCODE_TABLE_COUNT (sizeof(OPCODE_TABLE) / sizeof(OPCODE_TABLE[0]))
 
+/* OPCODE_TABLE indexed by opcode, filled on first use. Searching the table
+ * for every instruction was most of the time each instruction took. */
+static const OpcodeRow *rows_by_opcode[256];
+static bool rows_indexed;
+
 static const OpcodeRow *find_row(uint8_t opcode) {
-	for (size_t i = 0; i < OPCODE_TABLE_COUNT; i++) {
-		if (OPCODE_TABLE[i].opcode == opcode) {
-			return &OPCODE_TABLE[i];
+	if (!rows_indexed) {
+		for (size_t i = 0; i < OPCODE_TABLE_COUNT; i++) {
+			rows_by_opcode[OPCODE_TABLE[i].opcode] = &OPCODE_TABLE[i];
 		}
+		rows_indexed = true;
 	}
-	return NULL;
+	return rows_by_opcode[opcode];
 }
 
 void cpu6502_update_nz(Cpu6502 *cpu, uint8_t value) {
