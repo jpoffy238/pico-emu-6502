@@ -56,7 +56,7 @@ FW_BUILD_DIR := build/firmware
 TEMP_OFFSET_C := 10
 
 # Shown on the LCD and console at boot. At most 6 characters fit the LCD line.
-FW_VERSION := 1.0
+FW_VERSION := 1.1
 
 # -O2 matters a great deal here: the CPU core is an interpreter, so every
 # emulated instruction pays for unoptimized code. The -fno-tree-... flag stops

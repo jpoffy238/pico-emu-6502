@@ -48,20 +48,25 @@ static FloppyCache disk_cache;
 
 /* A millisecond counter for programs, to time things with: reading the first
  * register latches the count, then all four bytes read low to high. Stays 0 if
- * the TIMER isn't counting. rtest.c uses it. */
+ * the TIMER isn't counting. Followed by the disk link's retry count (16 bits,
+ * low byte first). rtest.c uses both. */
 #define TICKS_BASE 0x9010
-#define TICKS_END 0x9013
+#define TICKS_END 0x9015
 
 typedef struct {
 	Device device;
 	bool running;
 	uint32_t latched_ms;
+	const FloppyUartDevice *floppy;
 } TicksDevice;
 
 static uint8_t ticks_read8(Device *self, uint16_t addr) {
 	TicksDevice *ticks = (TicksDevice *) self->ctx;
 	if (addr == 0) {
 		ticks->latched_ms = ticks->running ? (uint32_t) (board_time_us() / 1000u) : 0;
+	}
+	if (addr >= 4) {
+		return (uint8_t) (ticks->floppy->retries >> (8 * (addr - 4)));
 	}
 	return (uint8_t) (ticks->latched_ms >> (8 * addr));
 }
@@ -226,6 +231,7 @@ int main(void) {
 	bus_attach(&bus, (AddressRange) {CONSOLE_UART_BASE, CONSOLE_UART_END}, &console_uart.device);
 	bus_attach(&bus, (AddressRange) {FLOPPY_BASE, FLOPPY_END}, &floppy.device);
 	static TicksDevice ticks;
+	ticks.floppy = &floppy;
 	ticks.device = (Device) {.read8 = ticks_read8, .write8 = ticks_write8, .ctx = &ticks};
 	bus_attach(&bus, (AddressRange) {TICKS_BASE, TICKS_END}, &ticks.device);
 	bus_attach(&bus, (AddressRange) {0x0000, 0xFFFF}, &ram.device);
@@ -242,6 +248,10 @@ int main(void) {
 	ui.temp_ok = temp_sensor_init();
 	ui.tick_ok = board_time_init();
 	ticks.running = ui.tick_ok;
+	if (ui.tick_ok) {
+		/* lets the disk link retry a reply that never arrives */
+		floppy_uart_device_set_clock(&floppy, board_time_us);
+	}
 	wallclock_init(&ui.clock);
 	status_display_init(&ui.display);
 	log_str(&uart_console, "pico-emu-6502: firmware v" FW_VERSION "\r\n");
@@ -273,7 +283,7 @@ int main(void) {
 		uint8_t h, m, sec;
 		log_str(&uart_console, floppy_uart_device_get_time(&floppy, board_time_us, 1000000u, &h, &m, &sec)
 		    ? "pico-emu-6502: disk server answered\r\n"
-		    : "pico-emu-6502: NO ANSWER from disk server - check it is running, and GP4/GP5 wiring\r\n");
+		    : "pico-emu-6502: NO ANSWER from disk server - check it is running and up to date, and GP4/GP5 wiring\r\n");
 	}
 
 	Cpu6502 cpu;
